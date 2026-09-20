@@ -12,6 +12,9 @@
 #include <vector>
 #include "../index/neighbor.hpp"
 #include "memory.hpp"
+#include "search/checked_id.hpp"
+#include "search/search_buffer.hpp"
+#include "search/visited_set.hpp"
 
 #if defined(_MSC_VER)
   #include <intrin.h>
@@ -117,6 +120,8 @@ class DynamicBitset {
    */
   [[nodiscard]] auto size() const -> size_t { return size_; }
 };
+
+using DenseVisitedSet = DynamicBitset;
 
 /**
  * @brief A visited-set implementation backed by epoch tags.
@@ -276,87 +281,23 @@ class HierarchicalBitset {
   }
 };
 
-/// todo test this class.
 template <typename DistanceType, typename IDType>
-struct LinearPool {
-  LinearPool(IDType n, int capacity) : nb_(n), capacity_(capacity), data_(capacity_ + 1), vis_(n) {}
+struct [[deprecated("Use SearchBuffer and a separate VisitedSet")]] LinearPool
+    : SearchBuffer<DistanceType, IDType> {
+  using Base = SearchBuffer<DistanceType, IDType>;
 
-  auto find_bsearch(DistanceType dist) -> int {
-    int l = 0;
-    int r = size_;
-    while (l < r) {
-      int mid = (l + r) / 2;
-      if (data_[mid].distance_ > dist) {
-        r = mid;
-      } else {
-        l = mid + 1;
-      }
-    }
-    return l;
-  }
+  LinearPool(IDType n, int capacity) : Base(static_cast<size_t>(capacity)), vis_(n) {}
 
-  auto insert(IDType u, DistanceType dist) -> bool {
-    if (size_ == capacity_ && dist >= data_[size_ - 1].distance_) {
+  auto insert(IDType id, DistanceType distance) -> bool {
+    if (Base::is_full() && distance >= Base::top_dist()) {
       return false;
     }
-    int lo = find_bsearch(dist);
-    std::memmove(&data_[lo + 1], &data_[lo], (size_ - lo) * sizeof(Neighbor<IDType, DistanceType>));
-    data_[lo] = {u, dist};
-    if (size_ < capacity_) {
-      size_++;
-    }
-    if (static_cast<size_t>(lo) < cur_) {
-      cur_ = lo;
-    }
-    for (size_t i = 0; i < size_; i++) {
-      // LOG_INFO("i {} ,dist is {}", data_[i].id_, data_[i].distance_);
-    }
-    // LOG_INFO("cur is {} , size {}", cur_, size_);
-    return true;
+    return Base::insert(id, distance);
   }
 
-  void emplace_insert(IDType u, DistanceType dist) {
-    if (dist >= data_[size_ - 1].distance) {
-      return;
-    }
-    int lo = find_bsearch(dist);
-    std::memmove(&data_[lo + 1], &data_[lo], (size_ - lo) * sizeof(Neighbor<IDType, DistanceType>));
-    data_[lo] = {u, dist};
-  }
+  void emplace_insert(IDType id, DistanceType distance) { (void)insert(id, distance); }
 
-  auto top() -> IDType { return data_[cur_].id_; }
-  auto pop(DistanceType &dist) -> IDType {
-    set_checked(data_[cur_].id_);
-    int pre = cur_;
-    while (cur_ < size_ && is_checked(data_[cur_].id_)) {
-      cur_++;
-    }
-    dist = data_[pre].distance_;
-    return get_id(data_[pre].id_);
-  }
-
-  auto pop() -> IDType {
-    DistanceType dummy;
-    return pop(dummy);
-  }
-
-  auto has_next() const -> bool { return cur_ < size_; }
-  auto next_id() const -> IDType { return get_id(data_[cur_].id_); }
-  auto id(IDType i) const -> IDType { return get_id(data_[i].id_); }
-  auto dist(IDType i) const -> DistanceType { return data_[i].distance_; }
-  auto size() const -> size_t { return size_; }
-  auto capacity() const -> size_t { return capacity_; }
-
-  constexpr static int kMask = 2147483647;
-  auto get_id(IDType id) const -> IDType { return id & kMask; }
-  // Need to assert IDType is uint32_t instead of uint64_t
-  void set_checked(IDType &id) { id |= 1 << 31; }
-  auto is_checked(IDType id) -> bool { return (id >> 31 & 1) != 0; }
-  auto is_full() -> bool { return size_ == capacity_; }
-
-  size_t nb_, size_ = 0, cur_ = 0, capacity_;
-  std::vector<Neighbor<IDType, DistanceType>, AlignedAlloc<Neighbor<IDType, DistanceType>>> data_;
-  DynamicBitset vis_;
+  DenseVisitedSet vis_;
 };
 
 }  // namespace alaya

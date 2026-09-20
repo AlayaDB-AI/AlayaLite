@@ -106,8 +106,10 @@ class OverlayGraph {
    * @param cand_pool  The candidate pool for search.
    * @param dist_func The computer function of distance computation.
    */
-  template <typename CandPoolType, typename DistFuncType>
-  void initialize(CandPoolType &cand_pool, const DistFuncType &dist_func) const {
+  template <typename CandPoolType, typename VisitedSetType, typename DistFuncType>
+  void initialize(CandPoolType &cand_pool,
+                  VisitedSetType &visited,
+                  const DistFuncType &dist_func) const {
     uint32_t u = ep_;
     auto cur_dist = dist_func(u);
     for (int level = levels_[u]; level > 0; --level) {
@@ -126,9 +128,9 @@ class OverlayGraph {
         }
       }
     }
-    if (!cand_pool.vis_.get(u)) {
+    if (!visited.get(u)) {
       cand_pool.insert(u, cur_dist);
-      cand_pool.vis_.set(u);
+      visited.set(u);
     }
   }
 

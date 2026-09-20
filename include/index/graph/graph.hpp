@@ -132,15 +132,17 @@ struct Graph {
    * @param cand_pool  The candidate pool for search.
    * @param dist_func The computer function of distance computation.
    */
-  template <typename CandPoolType, typename DistFuncType>
-  void initialize_search(CandPoolType &cand_pool, const DistFuncType &dist_func) const {
+  template <typename CandPoolType, typename VisitedSetType, typename DistFuncType>
+  void initialize_search(CandPoolType &cand_pool,
+                         VisitedSetType &visited,
+                         const DistFuncType &dist_func) const {
     if (overlay_graph_) {
-      overlay_graph_->initialize(cand_pool, dist_func);
+      overlay_graph_->initialize(cand_pool, visited, dist_func);
     } else {
       for (auto ep : eps_) {
-        if (!cand_pool.vis_.get(ep)) {
+        if (!visited.get(ep)) {
           cand_pool.insert(ep, dist_func(ep));
-          cand_pool.vis_.set(ep);
+          visited.set(ep);
         }
       }
     }
