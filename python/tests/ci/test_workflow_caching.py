@@ -43,7 +43,14 @@ def _named_step(steps: list[dict], name: str) -> dict:
 
 def test_python_only_jobs_do_not_use_conan_cache_action() -> None:
     assert not _uses(_steps("precommit-checker.yaml", "pre-commit"), "./.github/actions/cache-restore")
-    assert not _uses(_steps("code-checker.yaml", "py-lint-check"), "./.github/actions/cache-restore")
+
+
+def test_ci_workflow_leaves_python_lint_to_precommit() -> None:
+    """Ruff and pylint run only in the pre-commit workflow, at its pinned versions."""
+    workflow = _yaml(WORKFLOWS / "code-checker.yaml")
+
+    assert "py-format-check" not in workflow["jobs"]
+    assert "py-lint-check" not in workflow["jobs"]
 
 
 def test_precommit_has_dedicated_hook_environment_cache() -> None:
@@ -107,6 +114,13 @@ def test_workflow_conan_cache_calls_are_arch_scoped_and_nonfatal_on_save_race() 
     assert all(
         step.get("continue-on-error") is True for step in conan_steps if step.get("with", {}).get("mode") == "save"
     )
+
+
+def test_cpp_coverage_pins_the_runner_image() -> None:
+    """ubuntu-latest moved to 26.04, whose lcov 2.4 rejects the gcc-13 coverage trace."""
+    jobs = _yaml(WORKFLOWS / "codecov.yaml")["jobs"]
+
+    assert jobs["codecov-cpp"]["runs-on"] == "ubuntu-24.04"
 
 
 def test_coverage_jobs_enable_ccache() -> None:
