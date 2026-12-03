@@ -374,6 +374,8 @@ TEST_F(RealtimeIndexTest, BackgroundMergesKeepEverythingVisible) {
 
 TEST_F(RealtimeIndexTest, RecoversUnmergedWritesFromWal) {
   auto fresh = random_vectors(300, kDim, 15);
+  // A vector of its own, so the self-search below cannot tie with another label.
+  auto replacement = random_vectors(1, kDim, 16);
   fs::path snapshot = fresh_dir("snap");
   extra_dirs_.push_back(snapshot);
   {
@@ -386,7 +388,7 @@ TEST_F(RealtimeIndexTest, RecoversUnmergedWritesFromWal) {
     }
     index.remove(3);
     index.remove(20001);
-    index.upsert(fresh.data() + 299 * kDim, 9);
+    index.upsert(replacement.data(), 9);
     index.sync();
     // Copy the directory while the index is still open: this is what a crash
     // right now would leave behind.
@@ -412,7 +414,7 @@ TEST_F(RealtimeIndexTest, RecoversUnmergedWritesFromWal) {
     EXPECT_FALSE(index.contains(20001));
     EXPECT_TRUE(index.contains(20000));
     EXPECT_TRUE(index.contains(20299));
-    EXPECT_EQ(self_top1(index, fresh.data() + 299 * kDim), 9U);
+    EXPECT_EQ(self_top1(index, replacement.data()), 9U);
     EXPECT_EQ(self_top1(index, fresh.data() + 10 * kDim), 20010U);
     index.merge();
     EXPECT_EQ(index.size(), kBase + 300 - 2);

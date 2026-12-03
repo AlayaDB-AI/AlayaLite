@@ -14,8 +14,9 @@
  *    flat preallocated arrays and slot ids never move;
  *  - writers reserve a slot with an atomic counter, then link it into the graph
  *    without any global lock (only a level-promotion lock, as in hnswlib);
- *  - every neighbor list is guarded by a per-node spin lock; readers copy a
- *    list under its lock, so there are no data races between search and insert;
+ *  - writers serialize on a per-node spin lock; readers copy neighbor lists
+ *    lock-free through atomic word loads, so search never writes shared
+ *    memory and there are no data races between search and insert;
  *  - deletes are tombstones: deleted nodes stay traversable but never appear
  *    in results.
  *
@@ -39,6 +40,7 @@
 #include <vector>
 
 #include "simd/distance_l2.hpp"
+#include "utils/prefetch.hpp"
 
 namespace alaya::diskann::realtime {
 
@@ -71,8 +73,12 @@ class MemHNSW {
     if (dim_ == 0 || capacity_ == 0) {
       throw std::invalid_argument("MemHNSW: dim and capacity must be > 0");
     }
-    vectors_ = std::make_unique<float[]>(static_cast<size_t>(capacity_) * dim_);
-    l0_links_ = std::make_unique<uint32_t[]>(static_cast<size_t>(capacity_) * (m0_ + 1));
+    // Vectors and level-0 lists are left uninitialized (insert() writes them
+    // before the slot becomes reachable): a new memtable is created while the
+    // realtime index holds its state lock, and zeroing ~40 MB there stalled
+    // searches for tens of milliseconds.
+    vectors_.reset(new float[static_cast<size_t>(capacity_) * dim_]);
+    l0_links_.reset(new uint32_t[static_cast<size_t>(capacity_) * (m0_ + 1)]);
     upper_links_.resize(capacity_);
     levels_ = std::make_unique<int32_t[]>(capacity_);
     labels_ = std::make_unique<uint64_t[]>(capacity_);
@@ -81,7 +87,6 @@ class MemHNSW {
     for (uint32_t i = 0; i < capacity_; ++i) {
       state_[i].store(0, std::memory_order_relaxed);
       locks_[i].store(0, std::memory_order_relaxed);
-      l0_links_[static_cast<size_t>(i) * (m0_ + 1)] = 0;
     }
   }
 
@@ -116,6 +121,7 @@ class MemHNSW {
     labels_[slot] = label;
     const int level = random_level(slot);
     levels_[slot] = level;
+    store_link(links(slot, 0)[0], 0);
     if (level > 0) {
       upper_links_[slot] = std::make_unique<uint32_t[]>(static_cast<size_t>(level) * (m_ + 1));
       for (int l = 1; l <= level; ++l) {
@@ -123,6 +129,7 @@ class MemHNSW {
       }
     }
 
+    ScratchLease scratch(*this);
     std::unique_lock<std::mutex> promote(promote_mutex_);
     uint64_t ep_packed = entry_.load(std::memory_order_acquire);
     if (ep_packed == kNoEntry) {
@@ -142,7 +149,7 @@ class MemHNSW {
 
     // Greedy descent through levels above the new node's level.
     for (int l = max_level; l > level; --l) {
-      greedy_step(q, l, ep, ep_dist);
+      greedy_step(q, l, ep, ep_dist, scratch.get());
     }
 
     // Phase 1: fill the new node's own lists on every level while it is still
@@ -152,15 +159,15 @@ class MemHNSW {
     const int top = std::min(level, max_level);
     std::vector<std::vector<std::pair<float, uint32_t>>> selected(static_cast<size_t>(top) + 1);
     for (int l = top; l >= 0; --l) {
-      auto cand = search_layer(q, ep, ep_dist, ef_construction_, l, slot, false);
+      auto cand = search_layer(q, ep, ep_dist, ef_construction_, l, slot, false, scratch.get());
       selected[l] = select_neighbors(cand, m_);
       {
         SpinGuard guard(locks_[slot]);
         uint32_t *list = links(slot, l);
-        list[0] = static_cast<uint32_t>(selected[l].size());
         for (size_t i = 0; i < selected[l].size(); ++i) {
-          list[1 + i] = selected[l][i].second;
+          store_link(list[1 + i], selected[l][i].second);
         }
+        store_link(list[0], static_cast<uint32_t>(selected[l].size()));
       }
       if (!cand.empty()) {
         ep = cand.front().second;
@@ -211,12 +218,14 @@ class MemHNSW {
     if (ep_packed == kNoEntry || k == 0) {
       return out;
     }
+    ScratchLease scratch(*this);
     uint32_t ep = entry_slot(ep_packed);
     float ep_dist = distance(query, ep);
     for (int l = entry_level(ep_packed); l > 0; --l) {
-      greedy_step(query, l, ep, ep_dist);
+      greedy_step(query, l, ep, ep_dist, scratch.get());
     }
-    auto cand = search_layer(query, ep, ep_dist, std::max(ef, k), 0, kInvalidSlot, true);
+    auto cand =
+        search_layer(query, ep, ep_dist, std::max(ef, k), 0, kInvalidSlot, true, scratch.get());
     out.reserve(std::min<size_t>(k, cand.size()));
     for (const auto &[d, id] : cand) {
       if (out.size() >= k) {
@@ -297,6 +306,48 @@ class MemHNSW {
     }
   };
 
+  /// Per-search working memory, pooled per graph: an epoch-tagged visited
+  /// array sized to capacity (hnswlib's VisitedList) plus reusable heap and
+  /// neighbor buffers, so a search neither allocates nor rehashes.
+  struct SearchScratch {
+    std::vector<uint16_t> tags;
+    uint16_t epoch = 0;
+    std::vector<std::pair<float, uint32_t>> frontier;
+    std::vector<std::pair<float, uint32_t>> best;
+    std::vector<uint32_t> nbrs;
+    std::vector<uint32_t> fresh;
+
+    void begin_pass() {
+      if (++epoch == 0) {
+        std::fill(tags.begin(), tags.end(), 0);
+        epoch = 1;
+      }
+    }
+    /// Returns true the first time @p id is seen in the current pass.
+    bool visit(uint32_t id) {
+      if (tags[id] == epoch) {
+        return false;
+      }
+      tags[id] = epoch;
+      return true;
+    }
+  };
+
+  /// Borrows a SearchScratch from the pool for one insert or search.
+  class ScratchLease {
+   public:
+    explicit ScratchLease(const MemHNSW &graph)
+        : graph_(graph), scratch_(graph.acquire_scratch()) {}
+    ~ScratchLease() { graph_.release_scratch(std::move(scratch_)); }
+    ScratchLease(const ScratchLease &) = delete;
+    auto operator=(const ScratchLease &) -> ScratchLease & = delete;
+    SearchScratch &get() { return *scratch_; }
+
+   private:
+    const MemHNSW &graph_;
+    std::unique_ptr<SearchScratch> scratch_;
+  };
+
   static uint64_t pack_entry(uint32_t slot, int level) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(level)) << 32) | slot;
   }
@@ -318,11 +369,26 @@ class MemHNSW {
     return upper_list(slot, level);
   }
 
-  /// Copy @p slot's list at @p level into @p out under the node lock.
+  /// Link-list words are only accessed atomically. Writers serialize on the
+  /// node's spin lock and store entries before the count (release); readers
+  /// take no lock. A reader racing a rewrite can see a mix of old and new
+  /// entries, but every word below the count it loads holds a node that was
+  /// already published, so the worst case is one stale or duplicate edge.
+  static uint32_t load_link(const uint32_t &word) {
+    return std::atomic_ref<uint32_t>(const_cast<uint32_t &>(word)).load(std::memory_order_acquire);
+  }
+  static void store_link(uint32_t &word, uint32_t value) {
+    std::atomic_ref<uint32_t>(word).store(value, std::memory_order_release);
+  }
+
+  /// Snapshot @p slot's list at @p level into @p out without locking.
   void copy_links(uint32_t slot, int level, std::vector<uint32_t> &out) const {
-    SpinGuard guard(locks_[slot]);
     const uint32_t *list = links(slot, level);
-    out.assign(list + 1, list + 1 + list[0]);
+    const uint32_t count = std::min(load_link(list[0]), level == 0 ? m0_ : m_);
+    out.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      out[i] = load_link(list[1 + i]);
+    }
   }
 
   int random_level(uint32_t slot) const {
@@ -336,16 +402,19 @@ class MemHNSW {
     return std::min(level, 16);
   }
 
-  void greedy_step(const float *q, int level, uint32_t &ep, float &ep_dist) const {
-    std::vector<uint32_t> nbrs;
+  void greedy_step(const float *q,
+                   int level,
+                   uint32_t &ep,
+                   float &ep_dist,
+                   SearchScratch &scratch) const {
     bool changed = true;
     while (changed) {
       changed = false;
       if (levels_[ep] < level) {
         return;
       }
-      copy_links(ep, level, nbrs);
-      for (const uint32_t n : nbrs) {
+      copy_links(ep, level, scratch.nbrs);
+      for (const uint32_t n : scratch.nbrs) {
         const float d = distance(q, n);
         if (d < ep_dist) {
           ep_dist = d;
@@ -363,59 +432,61 @@ class MemHNSW {
                                                        uint32_t ef,
                                                        int level,
                                                        uint32_t exclude,
-                                                       bool live_only) const {
+                                                       bool live_only,
+                                                       SearchScratch &scratch) const {
     // live_only (query path): tombstoned or half-linked nodes are traversed but
     // never occupy result slots, so deletes do not shrink the result set.
     auto admissible = [&](uint32_t id) {
       return id != exclude && (!live_only || (is_linked(id) && !is_deleted(id)));
     };
-    std::vector<uint32_t> visited_list;
-    visited_list.reserve(static_cast<size_t>(ef) * 4);
-    VisitedSet visited(visited_list);
-    std::priority_queue<std::pair<float, uint32_t>, std::vector<std::pair<float, uint32_t>>, Closer>
-        frontier;
-    std::
-        priority_queue<std::pair<float, uint32_t>, std::vector<std::pair<float, uint32_t>>, Farther>
-            best;
-    visited.insert(ep);
-    frontier.emplace(ep_dist, ep);
+    scratch.begin_pass();
+    auto &frontier = scratch.frontier;  // min-heap on distance
+    auto &best = scratch.best;          // max-heap on distance, at most ef entries
+    frontier.clear();
+    best.clear();
+    scratch.visit(ep);
+    frontier.emplace_back(ep_dist, ep);
     if (admissible(ep)) {
-      best.emplace(ep_dist, ep);
+      best.emplace_back(ep_dist, ep);
     }
-    std::vector<uint32_t> nbrs;
     while (!frontier.empty()) {
-      const auto [d, cur] = frontier.top();
-      if (!best.empty() && best.size() >= ef && d > best.top().first) {
+      const auto [d, cur] = frontier.front();
+      if (best.size() >= ef && d > best.front().first) {
         break;
       }
-      frontier.pop();
+      std::pop_heap(frontier.begin(), frontier.end(), Closer{});
+      frontier.pop_back();
       if (levels_[cur] < level) {
         continue;
       }
-      copy_links(cur, level, nbrs);
-      for (const uint32_t n : nbrs) {
-        if (!visited.insert(n)) {
-          continue;
+      copy_links(cur, level, scratch.nbrs);
+      // Mark first and prefetch every unvisited vector, then score them: the
+      // loads overlap instead of each distance waiting on its own miss.
+      scratch.fresh.clear();
+      for (const uint32_t n : scratch.nbrs) {
+        if (scratch.visit(n)) {
+          scratch.fresh.push_back(n);
+          prefetch_l1(vector_ptr(n));
         }
+      }
+      for (const uint32_t n : scratch.fresh) {
         const float nd = distance(q, n);
-        if (best.size() < ef || nd < best.top().first) {
-          frontier.emplace(nd, n);
+        if (best.size() < ef || nd < best.front().first) {
+          frontier.emplace_back(nd, n);
+          std::push_heap(frontier.begin(), frontier.end(), Closer{});
           if (admissible(n)) {
-            best.emplace(nd, n);
+            best.emplace_back(nd, n);
+            std::push_heap(best.begin(), best.end(), Farther{});
             if (best.size() > ef) {
-              best.pop();
+              std::pop_heap(best.begin(), best.end(), Farther{});
+              best.pop_back();
             }
           }
         }
       }
     }
-    std::vector<std::pair<float, uint32_t>> out;
-    out.reserve(best.size());
-    while (!best.empty()) {
-      out.push_back(best.top());
-      best.pop();
-    }
-    std::reverse(out.begin(), out.end());
+    std::vector<std::pair<float, uint32_t>> out(best.begin(), best.end());
+    std::sort(out.begin(), out.end());
     return out;
   }
 
@@ -447,15 +518,15 @@ class MemHNSW {
   void add_reverse_edge(uint32_t nbr, uint32_t slot, float dist, int level, uint32_t max_links) {
     SpinGuard guard(locks_[nbr]);
     uint32_t *list = links(nbr, level);
-    const uint32_t count = list[0];
+    const uint32_t count = load_link(list[0]);
     for (uint32_t i = 0; i < count; ++i) {
-      if (list[1 + i] == slot) {
+      if (load_link(list[1 + i]) == slot) {
         return;
       }
     }
     if (count < max_links) {
-      list[1 + count] = slot;
-      list[0] = count + 1;
+      store_link(list[1 + count], slot);
+      store_link(list[0], count + 1);
       return;
     }
     // Full: re-select among existing neighbors plus the new node.
@@ -464,63 +535,39 @@ class MemHNSW {
     cand.emplace_back(dist, slot);
     const float *base = vector_ptr(nbr);
     for (uint32_t i = 0; i < count; ++i) {
-      cand.emplace_back(l2_(base, vector_ptr(list[1 + i]), dim_), list[1 + i]);
+      const uint32_t id = load_link(list[1 + i]);
+      cand.emplace_back(l2_(base, vector_ptr(id), dim_), id);
     }
     std::sort(cand.begin(), cand.end());
     const auto kept = select_neighbors(cand, max_links);
-    list[0] = static_cast<uint32_t>(kept.size());
     for (size_t i = 0; i < kept.size(); ++i) {
-      list[1 + i] = kept[i].second;
+      store_link(list[1 + i], kept[i].second);
     }
+    store_link(list[0], static_cast<uint32_t>(kept.size()));
   }
 
-  /// Small open-addressing visited set backed by a caller-owned buffer; keeps
-  /// search allocation proportional to the nodes touched, not to capacity.
-  class VisitedSet {
-   public:
-    explicit VisitedSet(std::vector<uint32_t> &storage) : keys_(storage) {
-      keys_.assign(256, kEmpty);
-      mask_ = 255;
-    }
-    /// Returns true when @p id was not present.
-    bool insert(uint32_t id) {
-      if ((size_ + 1) * 2 > keys_.size()) {
-        grow();
+  std::unique_ptr<SearchScratch> acquire_scratch() const {
+    {
+      std::lock_guard<std::mutex> lock(scratch_mutex_);
+      if (!scratch_pool_.empty()) {
+        auto scratch = std::move(scratch_pool_.back());
+        scratch_pool_.pop_back();
+        return scratch;
       }
-      size_t pos = hash(id) & mask_;
-      while (keys_[pos] != kEmpty) {
-        if (keys_[pos] == id) {
-          return false;
-        }
-        pos = (pos + 1) & mask_;
-      }
-      keys_[pos] = id;
-      ++size_;
-      return true;
     }
+    auto scratch = std::make_unique<SearchScratch>();
+    scratch->tags.assign(capacity_, 0);
+    return scratch;
+  }
 
-   private:
-    static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
-    static size_t hash(uint32_t id) { return static_cast<size_t>(id) * 0x9E3779B1U; }
-    void grow() {
-      std::vector<uint32_t> old;
-      old.swap(keys_);
-      keys_.assign(old.size() * 2, kEmpty);
-      mask_ = keys_.size() - 1;
-      for (const uint32_t id : old) {
-        if (id != kEmpty) {
-          size_t pos = hash(id) & mask_;
-          while (keys_[pos] != kEmpty) {
-            pos = (pos + 1) & mask_;
-          }
-          keys_[pos] = id;
-        }
-      }
+  void release_scratch(std::unique_ptr<SearchScratch> scratch) const noexcept {
+    try {
+      std::lock_guard<std::mutex> lock(scratch_mutex_);
+      scratch_pool_.push_back(std::move(scratch));
+    } catch (...) {
+      // Dropping the buffer only costs a reallocation on the next search.
     }
-    std::vector<uint32_t> &keys_;
-    size_t mask_ = 0;
-    size_t size_ = 0;
-  };
+  }
 
   uint32_t dim_;
   uint32_t capacity_;
@@ -543,6 +590,8 @@ class MemHNSW {
   std::atomic<uint32_t> linked_{0};
   std::atomic<uint64_t> entry_{kNoEntry};
   std::mutex promote_mutex_;
+  mutable std::mutex scratch_mutex_;
+  mutable std::vector<std::unique_ptr<SearchScratch>> scratch_pool_;
 };
 
 }  // namespace alaya::diskann::realtime
