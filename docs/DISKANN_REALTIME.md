@@ -30,18 +30,18 @@ diskann.RealtimeIndex.build("idx", base_vectors, base_ids, build)
 # or: diskann.RealtimeIndex.from_disk_index("idx", "old_diskann_dir", build)
 
 params = diskann.RealtimeParams()
-params.load.num_threads = 16          # concurrent disk searches
+params.load.num_threads = 16  # concurrent disk searches
 params.memtable_capacity = 65536
 params.wal_sync = diskann.WalSync.PERIODIC
 
 with diskann.RealtimeIndex.open("idx", params) as index:
-    index.insert(vec, 42)              # returns in ~50 us, visible immediately
+    index.insert(vec, 42)  # returns in ~40 us, visible immediately
     index.upsert(new_vec, 42)
     index.remove(7)
     labels, distances = index.search(query, 10)
     index.batch_insert(vectors, ids, num_threads=4)
-    index.sync()                       # make every write so far durable
-    index.merge()                      # fold everything into the disk graph now
+    index.sync()  # make every write so far durable
+    index.merge()  # fold everything into the disk graph now
     print(index.stats())
 ```
 
