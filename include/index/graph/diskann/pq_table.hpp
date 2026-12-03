@@ -229,6 +229,27 @@ class PQTable {
     encode_residual_to_row(residual.data(), codes_.data() + point_id * n_chunks_);
   }
 
+  /// Store precomputed code rows (from encode_to_code): row r of @p codes goes
+  /// to point @p ids[r]. Grows the table once, like encode_one would.
+  void set_codes(const uint32_t *ids, uint64_t count, const uint8_t *codes) {
+    if (count == 0) {
+      return;
+    }
+    if (ids == nullptr || codes == nullptr) {
+      throw std::invalid_argument("PQTable::set_codes: null input");
+    }
+    const uint64_t new_points = static_cast<uint64_t>(*std::max_element(ids, ids + count)) + 1;
+    if (new_points > num_points_) {
+      codes_.resize(static_cast<size_t>(new_points) * n_chunks_, 0);
+      num_points_ = new_points;
+    }
+    for (uint64_t r = 0; r < count; ++r) {
+      std::memcpy(codes_.data() + static_cast<size_t>(ids[r]) * n_chunks_,
+                  codes + r * n_chunks_,
+                  n_chunks_);
+    }
+  }
+
   /// Encode one vector into a caller-owned code row without mutating the table.
   void encode_to_code(const float *vector, uint8_t *code_out) const {
     if (codebook_.empty()) {

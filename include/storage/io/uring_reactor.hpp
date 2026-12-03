@@ -98,6 +98,15 @@ class UringReactor {
       throw std::runtime_error("UringReactor: io_uring_queue_init failed: " +
                                std::string(strerror(-ret)));
     }
+    // A read the kernel cannot issue without blocking is punted to an io-wq
+    // worker thread, and io-wq starts a worker per punted read in flight. An
+    // O_DIRECT read of a range that is also in the page cache (an index file
+    // that was just copied, say) is always punted, so one update wave grew the
+    // process to ~8,000 kernel threads and stalled concurrent searches for up
+    // to 80 ms. Cap the pool; punted reads then queue on it, like blocking
+    // preads on a fixed set of threads. Best effort: needs Linux >= 5.15.
+    unsigned int max_workers[2] = {kMaxBoundedWorkers, 0};  // {bounded, unbounded}; 0 = keep
+    (void)io_uring_register_iowq_max_workers(&ring_, max_workers);
   }
 
   ~UringReactor() {
@@ -118,6 +127,9 @@ class UringReactor {
   }
 
   ALAYA_NON_COPYABLE_NON_MOVABLE(UringReactor);
+
+  /// io-wq workers per NUMA node for blocking (file) requests punted by this ring.
+  static constexpr unsigned kMaxBoundedWorkers = 16;
 
   /// True when the kernel supports what the reactor needs (io_uring with READ).
   static auto is_available() -> bool {
