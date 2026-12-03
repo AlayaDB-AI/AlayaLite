@@ -86,27 +86,44 @@ touched after the checkpoint is hidden or replaced by the replay.
 
 SIFT1M (980k base vectors, 128-d, R=64, PQ 32 chunks, whole graph cached,
 L=100), replaying a random delete+insert trace one operation at a time on 32
-cores (`tests/diskann/bench_diskann_realtime.cpp`, single runs):
+cores (`tests/diskann/bench_diskann_realtime.cpp`, single runs). The 1-writer
+rows replay 2,000 deletes and 2,000 inserts; the 4-writer row replays 10,000 of
+each into 4,096-vector memtables, so background merges run during the replay.
 
 | | `Index` (synchronous) | `RealtimeIndex` |
 |---|---|---|
-| insert latency, mean / p99 | 3.21 ms / 4.83 ms | 50 us / 91 us |
-| delete latency, mean | 104 us | 2.3 us |
-| delete+insert ops/s, 1 writer | 596 | 25,728 |
-| delete+insert ops/s, 4 writers | (serialized) | 54,357 |
+| insert latency, mean / p99 | 3.23 ms / 7.10 ms | 40 us / 71 us |
+| delete latency, mean | 129 us | 2.4 us |
+| delete+insert ops/s, 1 writer | 587 | 29,519 |
+| delete+insert ops/s, 4 writers | (serialized) | 63,802 |
 | found by an immediate self-search | 100% | 100% |
-| recall@10 after the ops are merged | 0.9631 | 0.9631 |
+| recall@10 after the ops are merged | 0.9659 | 0.9659 |
 
-With `wal_sync=ALWAYS` an insert costs about 125 us at the median (one
+With `wal_sync=ALWAYS` an insert costs about 110 to 120 us at the median (one
 group-committed fdatasync per batch of concurrent writers).
+
+Search throughput with 8 query threads, 10,000 queries per pass, around
+10,000 deletes and 10,000 inserts:
+
+| | `Index` | `RealtimeIndex` |
+|---|---|---|
+| freshly loaded | 31.7k QPS | 32.2k QPS |
+| after the writes, before merging | 27.7k | 26.5k (writes in one memtable) |
+| during the merge / flush | 28.2k | 26.0k, slowest query 6 ms |
+| after the merge / flush | 28.5k | 28.7k |
+
+The realtime merge here took 4.4 s plus a 5.2 s checkpoint while the 8
+threads searched. After the writes both paths serve about 10% fewer queries
+than the freshly loaded index; that loss is in the shared disk index, not in
+the realtime layer.
 
 ## Limits
 
-- Sustained ingest is bounded by merge throughput. On the setup above,
-  `merge()` folded 10k inserts and 10k deletes into the disk graph and
-  checkpointed it in 8.9 s with 8 merge threads. Above that rate the
-  memtables fill up and writers block until a merge frees one.
-- Queries slow down while a merge runs: 4 writers plus background merges cut
-  search throughput from 30k to 19k QPS on the setup above, because the merge
-  updates the same disk graph.
+- Sustained ingest is bounded by merge throughput: in the run above a merge
+  folded 10k inserts and 10k deletes into the disk graph in 4.4 s with 8 merge
+  threads. Above that rate the memtables fill up and writers block until a
+  merge frees one.
+- Every memtable adds an HNSW search to each query, about 30 us for a
+  10k-vector memtable at `memtable_ef=64`. Frozen memtables waiting for a merge
+  add up: with three memtables queries ran at 20.9k QPS instead of 26.5k.
 - One process per index directory; the index is not shared across processes.

@@ -55,7 +55,7 @@ struct Options {
   uint32_t writers = 1;
   uint32_t searchers = 0;  // background search threads during ingest
   uint32_t eval_threads = 8;
-  uint32_t nq = 1000;
+  uint32_t nq = 10000;
   uint32_t L = 100;
   uint32_t memtable = 65536;
   uint32_t memtable_ef = 64;
@@ -67,6 +67,7 @@ struct Options {
   WalSyncMode sync = WalSyncMode::kPeriodic;
   DiskANNUpdateIO update_io = DiskANNUpdateIO::kAuto;
   bool keep_work = false;
+  bool eval_during_merge = false;  // also measure search while merge() runs
 };
 
 struct FloatMatrix {
@@ -198,6 +199,8 @@ struct EvalResult {
   double recall = 0;
   double qps = 0;
   double mean_us = 0;
+  double p99_us = 0;
+  double max_us = 0;
 };
 
 EvalResult evaluate(const Engine &eng,
@@ -245,6 +248,8 @@ EvalResult evaluate(const Engine &eng,
   r.recall = total == 0 ? 0.0 : static_cast<double>(hits) / static_cast<double>(total);
   r.qps = nq / secs;
   r.mean_us = mean(lat);
+  r.p99_us = pct(lat, 0.99);
+  r.max_us = *std::max_element(lat.begin(), lat.end());
   return r;
 }
 
@@ -302,6 +307,8 @@ Options parse(int argc, char **argv) {
                                     : DiskANNUpdateIO::kAuto;
     } else if (a == "--keep_work") {
       o.keep_work = true;
+    } else if (a == "--eval_during_merge") {
+      o.eval_during_merge = true;
     } else {
       pos.push_back(a);
     }
@@ -480,10 +487,33 @@ int main(int argc, char **argv) {
       }
       report_eval("after_ingest");
       const auto m0 = Clock::now();
+      std::atomic<bool> merging{true};
+      std::vector<EvalResult> during;
+      std::vector<double> during_start_s;
+      std::thread during_eval;
+      if (opt.eval_during_merge) {
+        during_eval = std::thread([&] {
+          while (merging.load()) {
+            during_start_s.push_back(std::chrono::duration<double>(Clock::now() - m0).count());
+            during.push_back(evaluate(eng, queries, gt, gt_k, live, opt.eval_threads));
+          }
+        });
+      }
       if (eng.rt != nullptr) {
         rt.merge();
       } else {
         legacy.flush();
+      }
+      merging.store(false);
+      if (during_eval.joinable()) {
+        during_eval.join();
+        // The last pass overlaps the end of the merge only partly; report all
+        // passes so the reader sees the profile over the merge.
+        std::printf("[eval] during_merge passes=%zu (start_s qps p99_us max_us)\n", during.size());
+        for (size_t i = 0; i < during.size(); ++i) {
+          std::printf("[during] %.2f %.0f %.0f %.0f\n", during_start_s[i], during[i].qps,
+                      during[i].p99_us, during[i].max_us);
+        }
       }
       std::printf("[merge] round=%u %s_s=%.3f\n", round,
                   eng.rt != nullptr ? "merge" : "flush",

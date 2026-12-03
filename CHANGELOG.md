@@ -13,11 +13,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in-memory HNSW memtable and are searchable on return; a background thread
   merges full memtables into the disk graph through the batched in-place update
   path and checkpoints periodically; crash recovery replays the WAL. On SIFT1M,
-  single-insert latency drops from about 3.2 ms to about 50 us. See
+  single-insert latency drops from about 3.2 ms to about 40 us. See
   `docs/DISKANN_REALTIME.md`.
 - `bench_diskann_realtime`: replays an update trace one operation at a time
-  through either update path and reports latency, visibility, recall and merge
-  time.
+  through either update path and reports latency, visibility, recall, merge
+  time and search throughput during the merge.
+
+### Fixed
+- DiskANN batch inserts no longer starve behind concurrent searches. Searches
+  hold the PQ lock shared for their whole beam search and glibc's rwlock
+  prefers readers, so each insert's exclusive PQ write waited for a moment with
+  no search in flight: with 8 search threads a 10k-vector batch took 79 s
+  instead of 5 s. The PQ lock now gives writers priority, and a batch allocates
+  slots and stores PQ codes once per chunk instead of once per insert.
+- The io_uring update reactor caps its io-wq worker pool. O_DIRECT reads of
+  pages that are also in the page cache are punted to io-wq, which started a
+  worker per read in flight: an update batch grew the process to about 8,000
+  kernel threads and stalled concurrent searches for up to 80 ms.
+- DiskANN update paths hold the PQ lock while they read stored PQ codes; a
+  concurrent batch insert could reallocate the code table under them.
 
 ## [1.0.4] - 2026-07-22
 
