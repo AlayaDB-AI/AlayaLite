@@ -116,6 +116,13 @@ def test_workflow_conan_cache_calls_are_arch_scoped_and_nonfatal_on_save_race() 
     )
 
 
+def test_cpp_coverage_pins_the_runner_image() -> None:
+    """ubuntu-latest moved to 26.04, whose lcov 2.4 rejects the gcc-13 coverage trace."""
+    jobs = _yaml(WORKFLOWS / "codecov.yaml")["jobs"]
+
+    assert jobs["codecov-cpp"]["runs-on"] == "ubuntu-24.04"
+
+
 def test_coverage_jobs_enable_ccache() -> None:
     python_steps = _steps("codecov.yaml", "codecov-python")
     cpp_steps = _steps("codecov.yaml", "codecov-cpp")

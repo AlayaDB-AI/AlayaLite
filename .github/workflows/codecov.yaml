@@ -111,7 +111,9 @@ jobs:
         token: ${{ secrets.CODECOV_TOKEN }}
 
   codecov-cpp:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest became 26.04, whose lcov 2.4 rejects this job's
+    # gcc-13 trace file as inconsistent; 24.04 ships lcov 2.0.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       BUILD_JOBS: 2
