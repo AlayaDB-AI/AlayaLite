@@ -43,7 +43,14 @@ def _named_step(steps: list[dict], name: str) -> dict:
 
 def test_python_only_jobs_do_not_use_conan_cache_action() -> None:
     assert not _uses(_steps("precommit-checker.yaml", "pre-commit"), "./.github/actions/cache-restore")
-    assert not _uses(_steps("code-checker.yaml", "py-lint-check"), "./.github/actions/cache-restore")
+
+
+def test_ci_workflow_leaves_python_lint_to_precommit() -> None:
+    """Ruff and pylint run only in the pre-commit workflow, at its pinned versions."""
+    workflow = _yaml(WORKFLOWS / "code-checker.yaml")
+
+    assert "py-format-check" not in workflow["jobs"]
+    assert "py-lint-check" not in workflow["jobs"]
 
 
 def test_precommit_has_dedicated_hook_environment_cache() -> None:
