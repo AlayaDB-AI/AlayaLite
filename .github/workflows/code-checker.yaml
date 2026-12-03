@@ -52,41 +52,9 @@ jobs       :
       with:
         config: ./.typo.toml
 
-  py-format-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Check formatting with Ruff
-      uses: astral-sh/ruff-action@v3
-      with:
-        args: format --check --diff
-
-    - name: Lint code with Ruff
-      uses: astral-sh/ruff-action@v3
-      with:
-        args: check
-
-
-  py-lint-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@v5
-      with:
-        enable-cache: true
-        cache-dependency-glob: uv.lock
-
-    - name: Analysing the code with pylint
-      run: |
-        uvx pylint --rcfile=./python/.pylintrc \
-          ./examples/**/*.py \
-          ./python/src/alayalite/**/*.py \
-          ./python/tests/**/*.py
+  # Python formatting (ruff) and lint (ruff, pylint) run in the pre-commit
+  # workflow, at the versions pinned in .pre-commit-config.yaml, so CI and
+  # `make lint` always agree.
 
   codegen-drift-check:
     runs-on: ubuntu-latest
