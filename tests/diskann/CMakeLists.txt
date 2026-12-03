@@ -38,6 +38,11 @@ alaya_cc_target(
   GTEST
   SRCS test_diskann_portable_update.cpp
 )
+alaya_cc_target(
+  test_diskann_realtime
+  GTEST
+  SRCS test_diskann_realtime.cpp
+)
 
 alaya_add_test(
   NAME test_diskann_layout
@@ -67,6 +72,11 @@ alaya_add_test(
 alaya_add_test(
   NAME test_diskann_portable_update
   TARGET test_diskann_portable_update
+  LABELS diskann
+)
+alaya_add_test(
+  NAME test_diskann_realtime
+  TARGET test_diskann_realtime
   LABELS diskann
 )
 
@@ -148,6 +158,13 @@ if(ALAYA_ENABLE_LASER)
     bench_diskann_sift_update
     LASER
     SRCS bench_diskann_sift_update.cpp
+  )
+  # bench_diskann_realtime replays the same traces one operation at a time through either RealtimeDiskANNIndex or the
+  # synchronous DiskANNIndex::insert path and reports per-operation latency, visibility, recall, and merge time.
+  alaya_cc_target(
+    bench_diskann_realtime
+    LASER
+    SRCS bench_diskann_realtime.cpp
   )
   alaya_cc_target(make_diskann_sift_update_trace SRCS make_diskann_sift_update_trace.cpp)
 endif()

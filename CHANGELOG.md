@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `RealtimeDiskANNIndex` / `diskann.RealtimeIndex`: realtime ingestion layer over
+  the updatable DiskANN index. Writes go to a write-ahead log and a concurrent
+  in-memory HNSW memtable and are searchable on return; a background thread
+  merges full memtables into the disk graph through the batched in-place update
+  path and checkpoints periodically; crash recovery replays the WAL. On SIFT1M,
+  single-insert latency drops from about 3.2 ms to about 50 us. See
+  `docs/DISKANN_REALTIME.md`.
+- `bench_diskann_realtime`: replays an update trace one operation at a time
+  through either update path and reports latency, visibility, recall and merge
+  time.
+
 ## [1.0.4] - 2026-07-22
 
 ### Added
