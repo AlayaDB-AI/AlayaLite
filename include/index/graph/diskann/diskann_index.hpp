@@ -65,6 +65,7 @@
 #include "simd/distance_l2.hpp"
 #include "storage/io/uring_reactor.hpp"
 #include "utils/coro_gate.hpp"
+#include "utils/writer_priority_shared_mutex.hpp"
 
 namespace alaya::diskann {
 
@@ -442,9 +443,9 @@ class DiskANNIndex {
     const auto ts0 = std::chrono::steady_clock::now();
     const SearchSnapshot snapshot = make_search_snapshot();
     const bool use_pq = params.use_pq && has_pq_;
-    std::shared_lock<std::shared_mutex> pq_lock;
+    std::shared_lock<PQMutex> pq_lock;
     if (use_pq) {
-      pq_lock = std::shared_lock<std::shared_mutex>(pq_mutex_);
+      pq_lock = std::shared_lock<PQMutex>(pq_mutex_);
     }
 
     ThreadData *td = acquire();
@@ -1188,9 +1189,9 @@ class DiskANNIndex {
   /// PQ indexes use PQ beam distances; No-PQ indexes use exact-L2 disk greedy.
   std::vector<std::pair<uint32_t, float>> run_update_search(const float *query, uint32_t l) {
     const SearchSnapshot snapshot = make_search_snapshot();
-    std::shared_lock<std::shared_mutex> pq_lock;
+    std::shared_lock<PQMutex> pq_lock;
     if (has_pq_) {
-      pq_lock = std::shared_lock<std::shared_mutex>(pq_mutex_);
+      pq_lock = std::shared_lock<PQMutex>(pq_mutex_);
     }
     ThreadData *td = acquire();
     std::vector<std::pair<uint32_t, float>> results;
@@ -1250,9 +1251,10 @@ class DiskANNIndex {
         sp.use_pq = has_pq_;
         sp.rerank = false;
         // No pq_mutex_ here (a shared_mutex cannot be released on a different
-        // thread than locked it): safe because concurrent encode_pq_slot only
-        // writes codes of still-dark slots, all masked by snapshot.tombstone —
-        // see the note on pq_beam_search_async.
+        // thread than locked it): safe because a batch stores PQ codes only
+        // between chunks (allocate_and_encode_chunk), never while these
+        // coroutines run, and update APIs are serialized — see the note on
+        // pq_beam_search_async.
         if (has_pq_) {
           results = co_await pq_beam_search_async(ctx,
                                                   query,
@@ -1395,9 +1397,10 @@ class DiskANNIndex {
     std::vector<uint8_t> query_code(pq_n_chunks_);
     pq_.encode_to_code(query, query_code.data());
     if (update_insert_prune_) {
-      // Concurrent inserts append PQ codes (encode_pq_slot), which can
-      // reallocate the code table: every stored-code read holds pq_mutex_.
-      std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
+      // Inserts append PQ codes (encode_pq_slot, allocate_and_encode_chunk),
+      // which can reallocate the code table: every stored-code read holds
+      // pq_mutex_.
+      std::shared_lock<PQMutex> pq_lock(pq_mutex_);
       std::vector<alaya::vamana::Neighbor> pool;
       pool.reserve(cand.size());
       for (const auto &c : cand) {
@@ -1426,7 +1429,7 @@ class DiskANNIndex {
     std::vector<alaya::vamana::Neighbor> pool;
     pool.reserve(cand.size());
     {
-      std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
+      std::shared_lock<PQMutex> pq_lock(pq_mutex_);
       for (const auto &c : cand) {
         pool.emplace_back(c.first, pq_.pq_symmetric_distance(query_code.data(), c.first));
       }
@@ -1564,8 +1567,38 @@ class DiskANNIndex {
     if (!has_pq_) {
       return;
     }
-    std::unique_lock<std::shared_mutex> pq_lock(pq_mutex_);
+    std::unique_lock<PQMutex> pq_lock(pq_mutex_);
     pq_.encode_one(query, slot);
+  }
+
+  /// Allocate dark slots for vectors [begin, end) of a batch chunk and store
+  /// their PQ codes, one exclusive section each. Searches hold the PQ lock
+  /// shared for their whole beam search, so every exclusive acquisition makes
+  /// new searches wait for the in-flight ones to drain; once per chunk instead
+  /// of once per insert keeps concurrent queries flowing during a batch.
+  void allocate_and_encode_chunk(const float *vectors,
+                                 const uint64_t *labels,
+                                 uint32_t begin,
+                                 uint32_t end,
+                                 std::vector<uint32_t> &ids) {
+    {
+      std::unique_lock<std::shared_mutex> state_lock(update_mutex_);
+      std::lock_guard<std::mutex> slot_lock(slot_mutex_);
+      for (uint32_t i = begin; i < end; ++i) {
+        ids[i] = allocate_update_slot_unlocked(labels[i]);
+      }
+    }
+    if (!has_pq_) {
+      return;
+    }
+    // Encoding reads only the codebook, which never changes after load.
+    std::vector<uint8_t> codes(static_cast<size_t>(end - begin) * pq_n_chunks_);
+    for (uint32_t i = begin; i < end; ++i) {
+      pq_.encode_to_code(vectors + static_cast<uint64_t>(i) * dim_,
+                         codes.data() + static_cast<size_t>(i - begin) * pq_n_chunks_);
+    }
+    std::unique_lock<PQMutex> pq_lock(pq_mutex_);
+    pq_.set_codes(ids.data() + begin, end - begin, codes.data());
   }
 
   void validate_batch_insert_args(const float *vectors,
@@ -1728,11 +1761,12 @@ class DiskANNIndex {
     }
   };
 
-  /// Yi-style batch: end-to-end insert coroutines (search -> alloc -> write ->
-  /// publish -> stage edges -> reconnect), one when_all barrier per chunk of
-  /// batch_size. The earlier plan/reserve/write/reconnect phase pipeline put
-  /// four sync_wait barriers on every 32-insert chunk, which inverted thread
-  /// scaling (32 workers ran slower than 8); Yi has no intra-batch barriers.
+  /// Yi-style batch: slots and PQ codes for a chunk of batch_size are set up
+  /// first, then end-to-end insert coroutines (search -> write -> publish ->
+  /// stage edges -> reconnect) run with one when_all barrier per chunk. The earlier
+  /// plan/reserve/write/reconnect phase pipeline put four sync_wait barriers on every 32-insert
+  /// chunk, which inverted thread scaling (32 workers ran slower than 8); Yi has no intra-batch
+  /// barriers.
   std::vector<uint32_t> batch_insert_locked_with_pool(const float *vectors,
                                                       const uint64_t *labels,
                                                       uint32_t count,
@@ -1762,19 +1796,13 @@ class DiskANNIndex {
     };
 
     auto insert_one =
-        [this, &pool, &staged, &reconnect_one, vectors, labels, &ids](uint32_t i) -> coro::task<> {
+        [this, &pool, &staged, &reconnect_one, vectors, &ids](uint32_t i) -> coro::task<> {
       co_await pool.schedule();
       auto mark = std::chrono::steady_clock::now();
       const float *vec = vectors + static_cast<uint64_t>(i) * dim_;
       const std::vector<uint32_t> selected = co_await select_insert_neighbors_async(vec, pool);
       st_search_us_.fetch_add(stage_us_since(mark), std::memory_order_relaxed);
-      {
-        std::unique_lock<std::shared_mutex> state_lock(update_mutex_);
-        std::lock_guard<std::mutex> slot_lock(slot_mutex_);
-        ids[i] = allocate_update_slot_unlocked(labels[i]);
-      }
-      encode_pq_slot(vec, ids[i]);
-      st_alloc_us_.fetch_add(stage_us_since(mark), std::memory_order_relaxed);
+      // ids[i] was allocated (dark) and PQ-encoded with the whole chunk.
       if (page_io_->reactor_enabled()) {
         // ONE wave warms every page this insert will RMW: the slot's own page
         // (written below) plus all selected neighbors' pages (their reconnects
@@ -1805,6 +1833,9 @@ class DiskANNIndex {
 
     for (uint32_t off = 0; off < count; off += batch_size) {
       const uint32_t end = std::min<uint32_t>(count, off + batch_size);
+      auto alloc_mark = std::chrono::steady_clock::now();
+      allocate_and_encode_chunk(vectors, labels, off, end, ids);
+      st_alloc_us_.fetch_add(stage_us_since(alloc_mark), std::memory_order_relaxed);
       auto run = [&]() -> coro::task<> {
         std::vector<coro::task<>> tasks;
         tasks.reserve(end - off);
@@ -1849,7 +1880,7 @@ class DiskANNIndex {
                                                            const std::vector<uint32_t> &cand) {
     std::vector<alaya::vamana::Neighbor> pool;
     pool.reserve(cand.size());
-    std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
+    std::shared_lock<PQMutex> pq_lock(pq_mutex_);
     for (const uint32_t c : cand) {
       pool.emplace_back(c, pq_.pq_symmetric_distance(node_id, c));
     }
@@ -1884,7 +1915,7 @@ class DiskANNIndex {
       return new_nbrs;
     }
     if (has_pq_) {
-      std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
+      std::shared_lock<PQMutex> pq_lock(pq_mutex_);
       auto dist_fn = [this](uint32_t a, uint32_t b) -> float {
         return pq_.pq_symmetric_distance(a, b);
       };
@@ -2412,7 +2443,11 @@ class DiskANNIndex {
   mutable std::shared_mutex update_mutex_;  ///< shared search, exclusive mutation
   std::mutex update_serial_mutex_;
   std::mutex slot_mutex_;
-  mutable std::shared_mutex pq_mutex_;
+  /// Searches hold the PQ lock shared for their whole beam search, so with a
+  /// few concurrent searchers a reader-preferring lock would starve the
+  /// inserts that need it exclusively (measured: merges 16x slower under load).
+  using PQMutex = WriterPrioritySharedMutex;
+  mutable PQMutex pq_mutex_;
   std::array<std::mutex, kUpdateNodeLockStripes> update_node_locks_;
   uint64_t ops_since_last_insert_ = 0;
   uint64_t safety_net_fires_ = 0;
