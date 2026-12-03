@@ -1395,6 +1395,9 @@ class DiskANNIndex {
     std::vector<uint8_t> query_code(pq_n_chunks_);
     pq_.encode_to_code(query, query_code.data());
     if (update_insert_prune_) {
+      // Concurrent inserts append PQ codes (encode_pq_slot), which can
+      // reallocate the code table: every stored-code read holds pq_mutex_.
+      std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
       std::vector<alaya::vamana::Neighbor> pool;
       pool.reserve(cand.size());
       for (const auto &c : cand) {
@@ -1422,8 +1425,11 @@ class DiskANNIndex {
     }
     std::vector<alaya::vamana::Neighbor> pool;
     pool.reserve(cand.size());
-    for (const auto &c : cand) {
-      pool.emplace_back(c.first, pq_.pq_symmetric_distance(query_code.data(), c.first));
+    {
+      std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
+      for (const auto &c : cand) {
+        pool.emplace_back(c.first, pq_.pq_symmetric_distance(query_code.data(), c.first));
+      }
     }
     std::sort(pool.begin(), pool.end());
     std::vector<uint32_t> out;
@@ -1843,6 +1849,7 @@ class DiskANNIndex {
                                                            const std::vector<uint32_t> &cand) {
     std::vector<alaya::vamana::Neighbor> pool;
     pool.reserve(cand.size());
+    std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
     for (const uint32_t c : cand) {
       pool.emplace_back(c, pq_.pq_symmetric_distance(node_id, c));
     }
@@ -1877,6 +1884,7 @@ class DiskANNIndex {
       return new_nbrs;
     }
     if (has_pq_) {
+      std::shared_lock<std::shared_mutex> pq_lock(pq_mutex_);
       auto dist_fn = [this](uint32_t a, uint32_t b) -> float {
         return pq_.pq_symmetric_distance(a, b);
       };
