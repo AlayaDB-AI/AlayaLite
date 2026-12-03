@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-03
+
 ### Added
 - `RealtimeDiskANNIndex` / `diskann.RealtimeIndex`: realtime ingestion layer over
   the updatable DiskANN index. Writes go to a write-ahead log and a concurrent
@@ -14,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merges full memtables into the disk graph through the batched in-place update
   path and checkpoints periodically; crash recovery replays the WAL. On SIFT1M,
   single-insert latency drops from about 3.2 ms to about 40 us. See
-  `docs/DISKANN_REALTIME.md`.
+  `docs/DISKANN_REALTIME.md`. (#108)
 - `bench_diskann_realtime`: replays an update trace one operation at a time
   through either update path and reports latency, visibility, recall, merge
   time and search throughput during the merge.
@@ -371,7 +373,8 @@ First stable release of AlayaLite. Highlights since the 0.1.x alpha line:
 - RAG components (embedders, chunkers)
 - Basic CI/CD pipeline
 
-[Unreleased]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.5...HEAD
+[1.0.5]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.1...v1.0.2
