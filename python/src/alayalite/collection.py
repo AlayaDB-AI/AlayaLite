@@ -435,7 +435,7 @@ class Collection:
         if missing:
             raise KeyError(f"Item IDs not in the collection: {missing}")
 
-        return [np.asarray(cpp_index.get_data_by_id(internal_id)).tolist() for internal_id in internal_ids]
+        return [cpp_index.get_data_by_id(internal_id).tolist() for internal_id in internal_ids]
 
     def delete_by_filter(self, metadata_filter: dict, batch_size: int = 1000) -> int:
         """

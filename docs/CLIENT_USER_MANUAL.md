@@ -597,6 +597,15 @@ print(result["document"])
 print(result["metadata"])
 ```
 
+`get_by_id` skips IDs it does not find. To read the stored vectors, use
+`get_embeddings_by_id`, which returns one vector per ID in the order given and
+raises `KeyError` if any ID is missing or deleted. With the cosine metric the
+stored vectors are normalized:
+
+```python
+vectors = collection.get_embeddings_by_id(["doc-2", "doc-1"])
+```
+
 Insert or update records:
 
 ```python
