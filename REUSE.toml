@@ -41,9 +41,9 @@ SPDX-FileCopyrightText = "2024 the vsag project"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = "include/third_party/ngt/hashset.hpp"
+path = "include/utils/hashset.hpp"
 precedence = "override"
-SPDX-FileCopyrightText = "2015 Yahoo Japan Corporation"
+SPDX-FileCopyrightText = ["2015 Yahoo Japan Corporation", "2025 VectorDB.NTU"]
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
@@ -53,8 +53,7 @@ path = [
   "include/utils/rabitq_utils/fastscan.hpp",
   "include/utils/rabitq_utils/lut.hpp",
   "include/utils/rabitq_utils/rotator.hpp",
-  "include/utils/rabitq_utils/search_utils/buffer.hpp",
-  "include/utils/rabitq_utils/search_utils/hashset.hpp",
+  "include/utils/search/search_buffer.hpp",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2025 VectorDB.NTU"

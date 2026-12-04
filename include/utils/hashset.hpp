@@ -1,11 +1,22 @@
-// Portions of this implementation are consolidated from NGT and RaBitQ.
+// This code is modified based on NGT from Yahoo Japan
+// (https://github.com/yahoojapan/NGT) and on RaBitQ-Library from VectorDB.NTU
+// (https://github.com/VectorDB-NTU/RaBitQ-Library), and consolidates the
+// visited sets that LASER and the RaBitQ-based indexes used to keep separately.
 //
 // Copyright (C) 2015 Yahoo Japan Corporation
 // Copyright 2025 VectorDB.NTU
 //
-// Licensed under the Apache License, Version 2.0.
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
-// http://www.apache.org/licenses/LICENSE-2.0
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 #pragma once
 
