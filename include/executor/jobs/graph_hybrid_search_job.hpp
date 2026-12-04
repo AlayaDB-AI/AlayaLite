@@ -18,7 +18,6 @@
 #include "executor/search_info.hpp"
 #include "index/graph/graph.hpp"
 #include "search/hybrid_search_planner.hpp"
-#include "search/legacy_graph_search_backend.hpp"
 #include "space/rabitq_space.hpp"
 #include "space/space_concepts.hpp"
 #include "utils/log.hpp"
@@ -32,11 +31,10 @@
 namespace alaya {
 
 /**
- * @brief Compatibility facade that binds legacy graph/Space objects to hybrid query services.
+ * @brief Facade that binds graph/Space objects to the hybrid query services.
  *
- * Strategy selection and execution live in HybridSearchPlanner. This facade retains the existing
- * Python and C++ API while owning only graph-backend adaptation, scalar-view acquisition, external
- * item-ID materialization and plan telemetry.
+ * Strategy selection and execution live in HybridSearchPlanner. This facade keeps the existing
+ * Python and C++ API, owning only external item-ID materialization and plan telemetry.
  */
 template <typename DistanceSpaceType,
           typename BuildSpaceType = DistanceSpaceType,
@@ -45,8 +43,9 @@ template <typename DistanceSpaceType,
           typename IDType = typename DistanceSpaceType::IDTypeAlias>
   requires Space<DistanceSpaceType> && Space<BuildSpaceType>
 struct GraphHybridSearchJob {
-  using VectorBackend = VectorSearchBackend<DataType, IDType, DistanceType>;
-  using Planner = HybridSearchPlanner<DataType, IDType, DistanceType>;
+  using Job = GraphSearchJob<DistanceSpaceType, BuildSpaceType, DataType, DistanceType, IDType>;
+  using Planner =
+      HybridSearchPlanner<DistanceSpaceType, BuildSpaceType, DataType, DistanceType, IDType>;
   using Mode = typename Planner::Mode;
   using HybridPlanStats = typename Planner::PlanStats;
   using PlanStatsHook = std::function<void(const HybridPlanStats &)>;
@@ -56,41 +55,26 @@ struct GraphHybridSearchJob {
   static constexpr float kHybridSearchBFTopkThreshold =
       Planner::kBFTopkThreshold;  ///< Compatibility alias for the top-k cost threshold.
 
-  std::shared_ptr<DistanceSpaceType> space_ = nullptr;  ///< Legacy query-hot vector/metadata owner.
-  std::shared_ptr<BuildSpaceType> build_space_ = nullptr;     ///< Legacy exact-vector rerank owner.
-  std::shared_ptr<Graph<DataType, IDType>> graph_ = nullptr;  ///< Legacy graph implementation.
-  std::shared_ptr<VectorBackend> vector_backend_ = nullptr;   ///< Backend-neutral vector contract.
+  std::shared_ptr<DistanceSpaceType> space_ = nullptr;        ///< Query-hot vector/metadata owner.
+  std::shared_ptr<BuildSpaceType> build_space_ = nullptr;     ///< Exact-vector rerank owner.
+  std::shared_ptr<Graph<DataType, IDType>> graph_ = nullptr;  ///< Graph implementation.
 
   /**
-   * @brief Construct the compatibility facade and, by default, adapt the supplied graph objects.
-   * @param space Legacy search Space used by the default backend and scalar compatibility path.
-   * @param graph Legacy graph; required for non-RaBitQ default backends.
-   * @param build_space Exact/raw Space used for reranking by the default backend.
-   * @param vector_backend Optional backend injection that bypasses GraphSearchJob construction.
+   * @brief Build the facade and the graph search job that backs every strategy.
+   * @param space Search Space used by the graph job and the scalar filter path.
+   * @param graph Graph; required for non-RaBitQ spaces.
+   * @param build_space Exact/raw Space used for reranking.
    */
   explicit GraphHybridSearchJob(std::shared_ptr<DistanceSpaceType> space,
                                 std::shared_ptr<Graph<DataType, IDType>> graph = nullptr,
-                                std::shared_ptr<BuildSpaceType> build_space = nullptr,
-                                std::shared_ptr<VectorBackend> vector_backend = nullptr)
-      : space_(std::move(space)),
-        build_space_(std::move(build_space)),
-        graph_(std::move(graph)),
-        vector_backend_(std::move(vector_backend)) {
+                                std::shared_ptr<BuildSpaceType> build_space = nullptr)
+      : space_(std::move(space)), build_space_(std::move(build_space)), graph_(std::move(graph)) {
     if (space_ == nullptr) {
-      throw std::invalid_argument("space is required for graph hybrid search compatibility");
+      throw std::invalid_argument("space is required for graph hybrid search");
     }
-    if (vector_backend_ == nullptr) {
-      validate_legacy_components();
-      auto graph_job =
-          std::make_shared<GraphSearchJob<DistanceSpaceType, BuildSpaceType>>(space_,
-                                                                              graph_,
-                                                                              nullptr,
-                                                                              build_space_);
-      vector_backend_ =
-          std::make_shared<LegacyGraphSearchBackend<DistanceSpaceType, BuildSpaceType>>(
-              std::move(graph_job));
-    }
-    planner_ = std::make_unique<Planner>(vector_backend_);
+    validate_graph_components();
+    auto graph_job = std::make_shared<Job>(space_, graph_, nullptr, build_space_);
+    planner_ = std::make_unique<Planner>(std::move(graph_job));
   }
 
   /**
@@ -103,7 +87,7 @@ struct GraphHybridSearchJob {
   void set_plan_stats_hook(PlanStatsHook hook) { plan_stats_hook_ = std::move(hook); }
 
   /**
-   * @brief Resolve internal result IDs to external item IDs from the legacy Space scalar storage.
+   * @brief Resolve internal result IDs to external item IDs from the Space scalar storage.
    * @param ids Internal IDs produced by vector search.
    * @param count Number of valid entries in ids and res.
    * @param res Output slots receiving external item IDs.
@@ -130,13 +114,13 @@ struct GraphHybridSearchJob {
     std::fill(res, res + topk, std::string{});
   }
 
-  /** @brief Bind filter execution to the legacy Space scalar storage. */
+  /** @brief Bind filter execution to the Space scalar storage. */
   [[nodiscard]] auto make_filter_executor(const MetadataFilter &filter) const
       -> MetadataFilterExecutor<IDType> {
     if constexpr (DistanceSpaceType::has_scalar_data) {
       return MetadataFilterExecutor<IDType>(filter,
                                             space_->get_scalar_storage(),
-                                            vector_backend_->universe_size());
+                                            static_cast<size_t>(space_->get_data_num()));
     }
     throw std::runtime_error("hybrid search requires scalar metadata storage");
   }
@@ -290,8 +274,8 @@ struct GraphHybridSearchJob {
 #endif
 
  private:
-  /** @brief Validate objects required when constructing the legacy graph backend adapter. */
-  void validate_legacy_components() const {
+  /** @brief Validate the graph objects the search job needs for non-RaBitQ spaces. */
+  void validate_graph_components() const {
     if constexpr (!is_rabitq_space_v<DistanceSpaceType>) {
       if (graph_ == nullptr) {
         throw std::invalid_argument("graph is required for graph hybrid search");
@@ -324,7 +308,7 @@ struct GraphHybridSearchJob {
     }
   }
 
-  /** @brief Copy final ordered candidates into the legacy ID-only output API. */
+  /** @brief Copy final ordered candidates into the ID-only output API. */
   [[nodiscard]] static auto copy_candidate_ids(
       const std::vector<SearchCandidate<IDType, DistanceType>> &candidates,
       IDType *ids) -> uint32_t {

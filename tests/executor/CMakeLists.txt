@@ -65,44 +65,6 @@ alaya_add_test(
   FILTER RaBitQHybridSearchTest.*
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
-# Pure unit suites bundled in search_test: no external data files, fast enough for the coverage job. Register each
-# separately and tag it "unit" so ctest and the C++ coverage script (which selects
-# unit|storage|recovery|simd|space|utils) schedule and report them.
-alaya_add_test(
-  NAME executor_test_search_blocked_bitset_id_mask
-  TARGET search_test
-  FILTER BlockedBitsetIdMaskTest.*
-  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  LABELS unit
-)
-alaya_add_test(
-  NAME executor_test_search_hybrid_planner
-  TARGET search_test
-  FILTER HybridSearchPlannerTest.*
-  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  LABELS unit
-)
-alaya_add_test(
-  NAME executor_test_search_legacy_graph_backend
-  TARGET search_test
-  FILTER LegacyGraphSearchBackendTest.*
-  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  LABELS unit
-)
-alaya_add_test(
-  NAME executor_test_search_graph_job_unit
-  TARGET search_test
-  FILTER GraphSearchJobUnitTest.*
-  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  LABELS unit
-)
-alaya_add_test(
-  NAME executor_test_search_hybrid_job_unit
-  TARGET search_test
-  FILTER GraphHybridSearchJobUnitTest.*
-  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  LABELS unit
-)
 alaya_add_test(NAME executor_test_update TARGET update_test)
 alaya_add_test(NAME executor_test_mutex TARGET mutex_test)
 alaya_add_test(NAME executor_test_scheduler TARGET scheduler_test)

@@ -8,24 +8,29 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "scalar/id_set_algebra.hpp"
-#include "scalar/scalar_index.hpp"
-#include "storage/legacy_rocksdb_adapters.hpp"
-#include "storage/record_store.hpp"
+#include "storage/rocksdb_storage.hpp"
 #include "utils/metadata_filter.hpp"
 #include "utils/query_utils.hpp"
 #include "utils/scalar_data.hpp"
 
 namespace alaya {
 
+/**
+ * @brief Compiles a metadata filter into an indexed candidate plan over RocksDB secondary indexes.
+ *
+ * A single indexed condition, or any AND/OR/NOT combination of indexed conditions, is resolved by
+ * intersecting / uniting / complementing the per-condition ID sets returned by the storage indexes,
+ * avoiding the O(N) record scan the unindexed path falls back to. Residual (unindexed) predicates
+ * are evaluated against the canonical record read back from storage.
+ */
 template <typename IDType>
 class MetadataFilterExecutor {
  public:
@@ -43,87 +48,18 @@ class MetadataFilterExecutor {
     bool exact_ = false;
   };
 
-  enum class IndexBuildMode {
-    kBuild,
-  };
-
-  /** @brief Build an executor through compatibility adapters over legacy RocksDB storage. */
+  /** @brief Bind the executor to RocksDB storage and compile the indexed fast path. */
   MetadataFilterExecutor(const MetadataFilter &filter,
                          const RocksDBStorage<IDType> *storage,
-                         size_t data_num,
-                         IndexBuildMode index_build_mode = IndexBuildMode::kBuild)
-      : filter_(filter), data_num_(data_num), allow_ids_(data_num) {
-    if (storage == nullptr) {
+                         size_t data_num)
+      : filter_(filter), storage_(storage), data_num_(data_num), allow_ids_(data_num) {
+    if (storage_ == nullptr) {
       throw std::invalid_argument("Storage cannot be null");
     }
-
-    owned_scalar_index_ = std::make_shared<LegacyRocksDBScalarIndex<IDType>>(storage);
-    owned_record_store_ = std::make_shared<LegacyRocksDBRecordStore<IDType>>(storage);
-    scalar_index_ = owned_scalar_index_.get();
-    record_store_ = owned_record_store_.get();
-
-    initialize(index_build_mode);
-  }
-
-  /** @brief Build an executor from storage-engine-neutral scalar query providers. */
-  MetadataFilterExecutor(const MetadataFilter &filter,
-                         const ScalarIndex<IDType> *scalar_index,
-                         const RecordStore<IDType> *record_store,
-                         size_t data_num,
-                         IndexBuildMode index_build_mode = IndexBuildMode::kBuild)
-      : filter_(filter),
-        scalar_index_(scalar_index),
-        record_store_(record_store),
-        data_num_(data_num),
-        allow_ids_(data_num) {
-    if (scalar_index_ == nullptr || record_store_ == nullptr) {
-      throw std::invalid_argument("ScalarIndex and RecordStore cannot be null");
-    }
-    if (scalar_index_->generation() != record_store_->generation()) {
-      throw std::invalid_argument("ScalarIndex and RecordStore generations do not match");
-    }
-
-    initialize(index_build_mode);
-  }
-
-  /** @brief Build an executor over a generation-stable provider view with explicit live IDs. */
-  MetadataFilterExecutor(const MetadataFilter &filter,
-                         const ScalarIndex<IDType> *scalar_index,
-                         const RecordStore<IDType> *record_store,
-                         size_t data_num,
-                         const DynamicBitset *live_mask,
-                         size_t live_count,
-                         IndexBuildMode index_build_mode = IndexBuildMode::kBuild)
-      : filter_(filter),
-        scalar_index_(scalar_index),
-        record_store_(record_store),
-        data_num_(data_num),
-        live_mask_(live_mask),
-        live_count_(live_count),
-        allow_ids_(data_num) {
-    if (scalar_index_ == nullptr || record_store_ == nullptr || live_mask_ == nullptr) {
-      throw std::invalid_argument("ScalarIndex, RecordStore and live mask cannot be null");
-    }
-    if (scalar_index_->generation() != record_store_->generation()) {
-      throw std::invalid_argument("ScalarIndex and RecordStore generations do not match");
-    }
-    if (live_mask_->size() != data_num_ || live_count_ > data_num_) {
-      throw std::invalid_argument("Live mask does not match the scalar ID universe");
-    }
-
-    initialize(index_build_mode);
-  }
-
- private:
-  /** @brief Collect residual fields and optionally compile the scalar-index fast path. */
-  void initialize(IndexBuildMode index_build_mode) {
     collect_required_fields(filter_, required_fields_);
-    if (index_build_mode == IndexBuildMode::kBuild) {
-      build_index_fast_path();
-    }
+    build_index_fast_path();
   }
 
- public:
   [[nodiscard]] auto filter() const -> const MetadataFilter & { return filter_; }
 
   /**
@@ -132,9 +68,7 @@ class MetadataFilterExecutor {
    * This says nothing about scalar-index availability. A non-empty unindexed filter returns false
    * and must still be evaluated through the residual/full-scan path.
    */
-  [[nodiscard]] auto is_trivially_true() const -> bool {
-    return filter_.is_empty() && live_count_ == data_num_;
-  }
+  [[nodiscard]] auto is_trivially_true() const -> bool { return filter_.is_empty(); }
   [[nodiscard]] auto has_index_fast_path() const -> bool { return has_index_fast_path_; }
   [[nodiscard]] auto index_fast_path_is_exact() const -> bool { return index_fast_path_exact_; }
   [[nodiscard]] auto index_fast_path_uses_materialized_ids() const -> bool {
@@ -165,7 +99,7 @@ class MetadataFilterExecutor {
   }
 
   [[nodiscard]] auto match(IDType id) const -> bool {
-    if (!is_live(id)) {
+    if (!in_range(id)) {
       return false;
     }
     if (filter_.is_empty()) {
@@ -183,11 +117,11 @@ class MetadataFilterExecutor {
   }
 
   [[nodiscard]] auto match_raw_value(IDType id) const -> bool {
-    if (!is_live(id)) {
+    if (!in_range(id)) {
       return false;
     }
     std::string raw_value;
-    if (!record_store_->get_raw_scalar(id, raw_value)) {
+    if (!storage_->get_raw_value(id, raw_value)) {
       return false;
     }
     return evaluate_raw_value(raw_value);
@@ -207,7 +141,7 @@ class MetadataFilterExecutor {
 
     if (filter_.is_empty()) {
       for (size_t i = 0; i < ids.size(); ++i) {
-        if (is_live(ids[i])) {
+        if (in_range(ids[i])) {
           ++result.matched_count_;
         } else {
           result.blocked_.set(i);
@@ -218,7 +152,7 @@ class MetadataFilterExecutor {
 
     if (has_index_fast_path_) {
       for (size_t i = 0; i < ids.size(); ++i) {
-        if (!is_live(ids[i]) || !allow_ids_.get(ids[i])) {
+        if (!in_range(ids[i]) || !allow_ids_.get(ids[i])) {
           result.blocked_.set(i);
         } else if (index_fast_path_exact_ || match_raw_value(ids[i])) {
           ++result.matched_count_;
@@ -229,9 +163,9 @@ class MetadataFilterExecutor {
       return result;
     }
 
-    auto raw_values = record_store_->batch_get_raw_scalars(ids);
+    auto raw_values = storage_->batch_get_raw_values(ids);
     for (size_t i = 0; i < ids.size(); ++i) {
-      if (!is_live(ids[i]) || raw_values[i].empty()) {
+      if (!in_range(ids[i]) || raw_values[i].empty()) {
         result.blocked_.set(i);
         continue;
       }
@@ -249,30 +183,17 @@ class MetadataFilterExecutor {
     BlockedBitsetResult result(data_num_);
 
     if (filter_.is_empty()) {
-      result.matched_count_ = live_count_;
-      if (live_mask_ != nullptr) {
-        for (size_t raw_id = 0; raw_id < data_num_; ++raw_id) {
-          if (!live_mask_->get(raw_id)) {
-            result.blocked_.set(raw_id);
-          }
-        }
-      }
+      result.matched_count_ = data_num_;
       return result;
     }
 
     if (has_index_fast_path_) {
       result.blocked_.set_all();
       visit_index_fast_path_ids([&](IDType id) {
-        if (!is_live(id)) {
-          return;
-        }
         if (index_fast_path_exact_) {
           result.blocked_.reset(id);
           ++result.matched_count_;
-          return;
-        }
-
-        if (match(id)) {
+        } else if (match(id)) {
           result.blocked_.reset(id);
           ++result.matched_count_;
         }
@@ -315,51 +236,115 @@ class MetadataFilterExecutor {
   }
 
  private:
-  /** @brief Return whether an ID belongs to the provider generation rather than a deleted hole. */
-  [[nodiscard]] auto is_live(IDType id) const -> bool {
-    auto raw_id = static_cast<size_t>(id);
-    return raw_id < data_num_ && (live_mask_ == nullptr || live_mask_->get(raw_id));
+  /** @brief Whether an ID is inside the internal-ID universe [0, data_num_). */
+  [[nodiscard]] auto in_range(IDType id) const -> bool {
+    return static_cast<size_t>(id) < data_num_;
   }
 
   [[nodiscard]] auto is_indexed_field(const std::string &field) const -> bool {
-    return scalar_index_->is_indexed_field(field);
+    const auto &fields = storage_->config().indexed_fields_;
+    return std::find(fields.begin(), fields.end(), field) != fields.end();
   }
 
+  /** @brief Resolve one indexable condition to matching internal IDs via the storage indexes. */
   [[nodiscard]] auto lookup_indexed_ids(const FilterCondition &cond) const
       -> std::optional<std::vector<IDType>> {
-    return scalar_index_->lookup(cond);
+    if (!is_indexed_field(cond.field)) {
+      return std::nullopt;
+    }
+    switch (cond.op) {
+      case FilterOp::EQ:
+        return storage_->get_ids_by_field_value(cond.field, cond.value);
+      case FilterOp::IN_SET: {
+        std::vector<IDType> ids;
+        for (const auto &value : cond.values) {
+          auto partial = storage_->get_ids_by_field_value(cond.field, value);
+          ids.insert(ids.end(), partial.begin(), partial.end());
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        return ids;
+      }
+      case FilterOp::GE:
+        return lookup_lower_bound(cond, false);
+      case FilterOp::GT:
+        return lookup_lower_bound(cond, true);
+      case FilterOp::LE:
+        return lookup_upper_bound(cond, false);
+      case FilterOp::LT:
+        return lookup_upper_bound(cond, true);
+      default:
+        return std::nullopt;
+    }
   }
 
-  void normalize_indexed_ids(std::vector<IDType> &ids) const {
+  /** @brief Resolve GE or GT for the numeric type carried by a condition. */
+  [[nodiscard]] auto lookup_lower_bound(const FilterCondition &cond, bool exclusive) const
+      -> std::optional<std::vector<IDType>> {
+    if (std::holds_alternative<int64_t>(cond.value)) {
+      auto value = std::get<int64_t>(cond.value);
+      if (exclusive && value == std::numeric_limits<int64_t>::max()) {
+        return std::vector<IDType>{};
+      }
+      return storage_->get_ids_by_int_range(cond.field,
+                                            exclusive ? value + 1 : value,
+                                            std::numeric_limits<int64_t>::max());
+    }
+    if (std::holds_alternative<double>(cond.value)) {
+      auto value = std::get<double>(cond.value);
+      return storage_
+          ->get_ids_by_double_range(cond.field,
+                                    exclusive
+                                        ? std::nextafter(value, std::numeric_limits<double>::max())
+                                        : value,
+                                    std::numeric_limits<double>::max());
+    }
+    return std::nullopt;
+  }
+
+  /** @brief Resolve LE or LT for the numeric type carried by a condition. */
+  [[nodiscard]] auto lookup_upper_bound(const FilterCondition &cond, bool exclusive) const
+      -> std::optional<std::vector<IDType>> {
+    if (std::holds_alternative<int64_t>(cond.value)) {
+      auto value = std::get<int64_t>(cond.value);
+      if (exclusive && value == std::numeric_limits<int64_t>::min()) {
+        return std::vector<IDType>{};
+      }
+      return storage_->get_ids_by_int_range(cond.field,
+                                            std::numeric_limits<int64_t>::min(),
+                                            exclusive ? value - 1 : value);
+    }
+    if (std::holds_alternative<double>(cond.value)) {
+      auto value = std::get<double>(cond.value);
+      return storage_
+          ->get_ids_by_double_range(cond.field,
+                                    std::numeric_limits<double>::lowest(),
+                                    exclusive
+                                        ? std::nextafter(value,
+                                                         std::numeric_limits<double>::lowest())
+                                        : value);
+    }
+    return std::nullopt;
+  }
+
+  void sort_and_bound_ids(std::vector<IDType> &ids) const {
     ids.erase(std::remove_if(ids.begin(),
                              ids.end(),
                              [this](IDType id) {
-                               return !is_live(id);
+                               return !in_range(id);
                              }),
               ids.end());
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
   }
 
-  void discard_out_of_range_ids(std::vector<IDType> &ids) const {
+  void bound_ids(std::vector<IDType> &ids) const {
     ids.erase(std::remove_if(ids.begin(),
                              ids.end(),
                              [this](IDType id) {
-                               return !is_live(id);
+                               return !in_range(id);
                              }),
               ids.end());
-  }
-
-  /** @brief Intersect an allow bitset with the live IDs and refresh its cardinality. */
-  void restrict_to_live_ids(DynamicBitset &allow_ids, size_t &matched_count) const {
-    matched_count = 0;
-    for (size_t raw_id = 0; raw_id < data_num_; ++raw_id) {
-      if (!is_live(static_cast<IDType>(raw_id))) {
-        allow_ids.reset(raw_id);
-      } else if (allow_ids.get(raw_id)) {
-        ++matched_count;
-      }
-    }
   }
 
   [[nodiscard]] static auto simple_condition_ids_are_unique(FilterOp op) -> bool {
@@ -398,7 +383,7 @@ class MetadataFilterExecutor {
       return std::nullopt;
     }
 
-    normalize_indexed_ids(*ids);
+    sort_and_bound_ids(*ids);
     auto matched_count = ids->size();
     return IndexedFilterPlan{std::move(*ids), std::nullopt, matched_count, true};
   }
@@ -408,12 +393,11 @@ class MetadataFilterExecutor {
     index_fast_path_exact_ = indexed_plan.exact_;
     allow_ids_.clear();
     if (indexed_plan.allow_ids_.has_value()) {
-      restrict_to_live_ids(*indexed_plan.allow_ids_, indexed_plan.matched_count_);
       allow_ids_ = std::move(*indexed_plan.allow_ids_);
       index_fast_path_uses_materialized_ids_ = false;
     } else {
       for (auto id : indexed_ids_) {
-        if (static_cast<size_t>(id) < data_num_) {
+        if (in_range(id)) {
           allow_ids_.set(id);
         }
       }
@@ -431,9 +415,9 @@ class MetadataFilterExecutor {
     }
 
     if (simple_condition_ids_are_unique(condition.op)) {
-      discard_out_of_range_ids(*ids);
+      bound_ids(*ids);
     } else {
-      normalize_indexed_ids(*ids);
+      sort_and_bound_ids(*ids);
     }
     auto matched_count = ids->size();
     return IndexedFilterPlan{std::move(*ids), std::nullopt, matched_count, true};
@@ -533,26 +517,16 @@ class MetadataFilterExecutor {
       return std::nullopt;
     }
     // The complement is taken over the whole ID universe [0, data_num_), which also contains
-    // internal IDs whose records were deleted. restrict_to_live_ids drops those holes only when a
-    // live mask is available; otherwise it is a no-op. The plan may be marked exact -- letting
-    // match() and build_blocked_bitset() skip the per-candidate record read -- only when the
-    // survivors are proven live: either a live mask covers the universe, or there are no deleted
-    // rows at all (the live record count equals the universe size, so IDs are a dense [0,
-    // data_num_) with no holes). Otherwise mark it non-exact so those paths read the record and
-    // drop deleted rows from the complement.
-    const bool complement_is_exact = live_mask_ != nullptr || record_store_->size() == data_num_;
-    if (child_plan->allow_ids_.has_value()) {
-      auto [allow_ids, matched_count] =
-          ScalarIdSetAlgebra<IDType>::complement(*child_plan->allow_ids_, data_num_);
-      restrict_to_live_ids(allow_ids, matched_count);
-      return IndexedFilterPlan{std::vector<IDType>{},
-                               std::move(allow_ids),
-                               matched_count,
-                               complement_is_exact};
-    }
+    // internal IDs whose records were deleted (remove() leaves a hole but keeps data_num_). The
+    // plan may be marked exact -- letting match() and build_blocked_bitset() skip the per-candidate
+    // record read -- only when there are no deletions, i.e. the live record count still equals the
+    // universe size so IDs are a dense [0, data_num_) with no holes. Otherwise mark it non-exact so
+    // those paths read the record back and drop the deleted rows from the complement.
+    const bool complement_is_exact = storage_->count() == data_num_;
     auto [allow_ids, matched_count] =
-        ScalarIdSetAlgebra<IDType>::complement(child_plan->ids_, data_num_);
-    restrict_to_live_ids(allow_ids, matched_count);
+        child_plan->allow_ids_.has_value()
+            ? ScalarIdSetAlgebra<IDType>::complement(*child_plan->allow_ids_, data_num_)
+            : ScalarIdSetAlgebra<IDType>::complement(child_plan->ids_, data_num_);
     return IndexedFilterPlan{std::vector<IDType>{},
                              std::move(allow_ids),
                              matched_count,
@@ -607,18 +581,13 @@ class MetadataFilterExecutor {
   }
 
   const MetadataFilter &filter_;  ///< Parsed predicate tree whose lifetime exceeds this executor.
-  std::shared_ptr<ScalarIndex<IDType>> owned_scalar_index_;  ///< Legacy compatibility adapter.
-  std::shared_ptr<RecordStore<IDType>> owned_record_store_;  ///< Legacy compatibility adapter.
-  const ScalarIndex<IDType> *scalar_index_ = nullptr;  ///< Non-owning secondary-index provider.
-  const RecordStore<IDType> *record_store_ = nullptr;  ///< Non-owning canonical-record provider.
-  size_t data_num_ = 0;                       ///< Valid internal-ID universe [0, data_num_).
-  const DynamicBitset *live_mask_ = nullptr;  ///< Non-owning immutable mask; null means all live.
-  size_t live_count_ = data_num_;             ///< Live IDs represented by live_mask_.
+  const RocksDBStorage<IDType> *storage_ = nullptr;  ///< Non-owning scalar index/record provider.
+  size_t data_num_ = 0;                              ///< Internal-ID universe [0, data_num_).
   std::unordered_set<std::string> required_fields_;  ///< Fields needed for residual evaluation.
   DynamicBitset allow_ids_;             ///< Materialized candidates for the current indexed plan.
   std::vector<IDType> indexed_ids_;     ///< Sorted candidates when vector form is cheaper.
   size_t indexed_count_ = 0;            ///< Candidate count before residual evaluation.
-  bool has_index_fast_path_ = false;    ///< At least one predicate branch used ScalarIndex.
+  bool has_index_fast_path_ = false;    ///< At least one predicate branch used the index.
   bool index_fast_path_exact_ = false;  ///< Indexed candidates fully decide the predicate.
   bool index_fast_path_uses_materialized_ids_ = true;  ///< indexed_ids_ is authoritative.
 };

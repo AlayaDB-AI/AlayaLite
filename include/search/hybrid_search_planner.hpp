@@ -13,27 +13,47 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "executor/jobs/graph_search_job.hpp"
 #include "executor/search_info.hpp"
-#include "search/blocked_bitset_id_mask.hpp"
-#include "search/vector_search_backend.hpp"
+#include "executor/vector_iterator.hpp"
+#include "space/rabitq_space.hpp"
+#include "space/space_concepts.hpp"
 #include "utils/log.hpp"
 #include "utils/metadata_filter_matcher.hpp"
+#include "utils/query_utils.hpp"
 
 namespace alaya {
 
+/** @brief One vector candidate with its exact distance, ordered by the planner. */
+template <typename IDType, typename DistanceType>
+struct SearchCandidate {
+  IDType id_{};              ///< Internal record ID.
+  DistanceType distance_{};  ///< Exact distance used for final ordering.
+};
+
 /**
- * @brief Selects and executes scalar-vector hybrid strategies over a vector backend contract.
+ * @brief Selects and executes scalar-vector hybrid strategies over a graph search job.
  *
  * Scalar predicate compilation and residual evaluation belong to MetadataFilterExecutor. This
  * planner only chooses between exact, post-filter, mask-pushdown and incremental candidate
- * execution; it has no knowledge of graph layout, vector quantization, or Space ownership.
+ * execution; it drives the graph job directly and never re-ranks, because the job already returns
+ * exact distances (including RaBitQ implicit reranking).
  */
-template <typename DataType, typename IDType, typename DistanceType>
+template <typename DistanceSpaceType,
+          typename BuildSpaceType = DistanceSpaceType,
+          typename DataType = typename DistanceSpaceType::DataTypeAlias,
+          typename DistanceType = typename DistanceSpaceType::DistanceTypeAlias,
+          typename IDType = typename DistanceSpaceType::IDTypeAlias>
+  requires Space<DistanceSpaceType> && Space<BuildSpaceType>
 class HybridSearchPlanner {
  public:
+  using Job = GraphSearchJob<DistanceSpaceType, BuildSpaceType, DataType, DistanceType, IDType>;
+  using Candidate = SearchCandidate<IDType, DistanceType>;
+
   static constexpr float kKnnBFFilterThreshold =
       0.93F;                                       ///< Exact search when filter rejects >= 93%.
   static constexpr float kBFTopkThreshold = 0.5F;  ///< Exact search when top-k covers >= 50%.
@@ -58,7 +78,7 @@ class HybridSearchPlanner {
     Mode initial_mode_ = Mode::kPlainSearch;   ///< Mode selected before runtime fallback.
     Mode executed_mode_ = Mode::kPlainSearch;  ///< Mode that produced the final results.
     size_t matched_count_ = 0;                 ///< Rows accepted by the scalar filter, when known.
-    size_t data_count_ = 0;                    ///< Internal-ID universe exposed by the backend.
+    size_t data_count_ = 0;                    ///< Internal-ID universe exposed by the graph job.
     double pass_rate_ = 0.0;                   ///< matched_count / data_count, when known.
     uint32_t requested_ef_ = 0;                ///< Caller-provided candidate traversal budget.
     uint32_t effective_ef_ = 0;                ///< Candidate budget after selectivity adjustment.
@@ -75,21 +95,24 @@ class HybridSearchPlanner {
 
   /** @brief Vector candidates plus the plan observation produced by one execution. */
   struct ExecutionResult {
-    std::vector<SearchCandidate<IDType, DistanceType>> candidates_;  ///< Final ordered neighbors.
-    PlanStats stats_;  ///< Selection and fallback data.
+    std::vector<Candidate> candidates_;  ///< Final ordered neighbors.
+    PlanStats stats_;                    ///< Selection and fallback data.
   };
 
-  using Backend = VectorSearchBackend<DataType, IDType, DistanceType>;
-
-  /** @brief Bind strategy execution to one vector-index backend instance. */
-  explicit HybridSearchPlanner(std::shared_ptr<Backend> backend) : backend_(std::move(backend)) {
-    if (backend_ == nullptr) {
-      throw std::invalid_argument("VectorSearchBackend cannot be null");
+  /** @brief Bind strategy execution to one graph search job. */
+  explicit HybridSearchPlanner(std::shared_ptr<Job> job) : job_(std::move(job)) {
+    if (job_ == nullptr) {
+      throw std::invalid_argument("GraphSearchJob cannot be null");
+    }
+    if (job_->space_ == nullptr) {
+      throw std::invalid_argument("GraphSearchJob is missing its search space");
     }
   }
 
-  /** @brief Return the vector backend's internal-ID universe. */
-  [[nodiscard]] auto universe_size() const -> size_t { return backend_->universe_size(); }
+  /** @brief Return the graph job's internal-ID universe. */
+  [[nodiscard]] auto universe_size() const -> size_t {
+    return static_cast<size_t>(job_->space_->get_data_num());
+  }
 
   /** @brief Return the stable telemetry name for a strategy. */
   [[nodiscard]] static auto mode_name(Mode mode) -> const char * {
@@ -119,8 +142,7 @@ class HybridSearchPlanner {
       case FilterExecHint::kAuto:
         if (filter_executor.has_index_fast_path()) {
           auto indexed_count = filter_executor.indexed_count();
-          if (filter_executor.index_fast_path_is_exact() &&
-              indexed_count == backend_->universe_size()) {
+          if (filter_executor.index_fast_path_is_exact() && indexed_count == universe_size()) {
             return Mode::kPlainSearch;
           }
           if (should_use_brute_force_search(search_info, indexed_count)) {
@@ -147,7 +169,7 @@ class HybridSearchPlanner {
     PlanStats stats;
     stats.initial_mode_ = mode;
     stats.executed_mode_ = mode;
-    stats.data_count_ = backend_->universe_size();
+    stats.data_count_ = universe_size();
     stats.requested_ef_ = search_info.ef_;
     stats.effective_ef_ = search_info.ef_;
 
@@ -167,7 +189,7 @@ class HybridSearchPlanner {
    * @brief Execute the selected hybrid strategy and return ordered internal-ID candidates.
    * @param query Raw query vector valid for the duration of this call.
    * @param search_info Requested top-k, candidate budget and filtering hint.
-   * @param filter_executor Generation-stable scalar predicate executor.
+   * @param filter_executor Scalar predicate executor bound to the same ID universe.
    * @param search_name Name used in diagnostic logging.
    */
   [[nodiscard]] auto execute(const DataType *query,
@@ -178,7 +200,7 @@ class HybridSearchPlanner {
       throw std::invalid_argument(std::string(search_name) + ": query cannot be null");
     }
     validate_search_info(search_info, search_name);
-    if (filter_executor.data_num() != backend_->universe_size()) {
+    if (filter_executor.data_num() != universe_size()) {
       throw std::invalid_argument("scalar and vector internal-ID universes do not match");
     }
 
@@ -223,12 +245,12 @@ class HybridSearchPlanner {
     return result;
   }
 
-  /** @brief Compute exact filtered top-k independently from ANN backend capabilities. */
+  /** @brief Compute exact filtered top-k by scanning the scalar candidate set. */
   [[nodiscard]] auto execute_brute_force_filter(
       const DataType *query,
       uint32_t topk,
       const MetadataFilterExecutor<IDType> &filter_executor,
-      const char *search_name) const -> std::vector<SearchCandidate<IDType, DistanceType>> {
+      const char *search_name) const -> std::vector<Candidate> {
     if (query == nullptr) {
       throw std::invalid_argument(std::string(search_name) + ": query cannot be null");
     }
@@ -239,7 +261,7 @@ class HybridSearchPlanner {
     BoundedCandidates result_pool(topk);
     auto add_if_matched = [&](IDType id) {
       if (filter_executor.match(id)) {
-        result_pool.insert({id, backend_->exact_distance(query, id)});
+        result_pool.insert({id, exact_distance(query, id)});
       }
     };
 
@@ -255,16 +277,16 @@ class HybridSearchPlanner {
       std::vector<uint8_t> matches;
       constexpr size_t kBatchSize = 1024;
       ids.reserve(kBatchSize);
-      for (size_t begin = 0; begin < backend_->universe_size(); begin += kBatchSize) {
+      for (size_t begin = 0; begin < universe_size(); begin += kBatchSize) {
         ids.clear();
-        auto end = std::min(backend_->universe_size(), begin + kBatchSize);
+        auto end = std::min(universe_size(), begin + kBatchSize);
         for (size_t raw_id = begin; raw_id < end; ++raw_id) {
           ids.push_back(static_cast<IDType>(raw_id));
         }
         filter_executor.eval_offsets(ids, matches);
         for (size_t i = 0; i < ids.size(); ++i) {
           if (matches[i] != 0) {
-            result_pool.insert({ids[i], backend_->exact_distance(query, ids[i])});
+            result_pool.insert({ids[i], exact_distance(query, ids[i])});
           }
         }
       }
@@ -276,9 +298,7 @@ class HybridSearchPlanner {
  private:
   struct CandidateWorseFirst {
     /** @brief Keep the largest distance at the priority-queue top. */
-    [[nodiscard]] auto operator()(const SearchCandidate<IDType, DistanceType> &left,
-                                  const SearchCandidate<IDType, DistanceType> &right) const
-        -> bool {
+    [[nodiscard]] auto operator()(const Candidate &left, const Candidate &right) const -> bool {
       if (left.distance_ != right.distance_) {
         return left.distance_ < right.distance_;
       }
@@ -293,7 +313,7 @@ class HybridSearchPlanner {
     explicit BoundedCandidates(size_t capacity) : capacity_(capacity) {}
 
     /** @brief Retain one candidate when it belongs to the best capacity elements. */
-    void insert(SearchCandidate<IDType, DistanceType> candidate) {
+    void insert(Candidate candidate) {
       if (capacity_ == 0) {
         return;
       }
@@ -314,8 +334,8 @@ class HybridSearchPlanner {
     [[nodiscard]] auto size() const -> size_t { return heap_.size(); }
 
     /** @brief Drain retained candidates into nearest-first order. */
-    [[nodiscard]] auto take_ordered() -> std::vector<SearchCandidate<IDType, DistanceType>> {
-      std::vector<SearchCandidate<IDType, DistanceType>> result;
+    [[nodiscard]] auto take_ordered() -> std::vector<Candidate> {
+      std::vector<Candidate> result;
       result.reserve(heap_.size());
       while (!heap_.empty()) {
         result.push_back(heap_.top());
@@ -327,9 +347,7 @@ class HybridSearchPlanner {
 
    private:
     size_t capacity_ = 0;  ///< Maximum candidates retained by this heap.
-    std::priority_queue<SearchCandidate<IDType, DistanceType>,
-                        std::vector<SearchCandidate<IDType, DistanceType>>,
-                        CandidateWorseFirst>
+    std::priority_queue<Candidate, std::vector<Candidate>, CandidateWorseFirst>
         heap_;  ///< Worst retained candidate is removed first.
   };
 
@@ -343,38 +361,90 @@ class HybridSearchPlanner {
     }
   }
 
-  /** @brief Run unfiltered vector search and normalize approximate backend distances if needed. */
+  /** @brief Run one graph ANN search, returning exact-distance candidates in backend order. */
+  [[nodiscard]] auto ann_search(const DataType *query,
+                                uint32_t topk,
+                                uint32_t candidate_budget,
+                                const DynamicBitset *blocked_mask) const -> std::vector<Candidate> {
+    std::vector<Candidate> result;
+    if (topk == 0) {
+      return result;
+    }
+    auto budget = std::max(topk, candidate_budget);
+    std::vector<IDType> ids(topk, std::numeric_limits<IDType>::max());
+    std::vector<DistanceType> distances(topk, std::numeric_limits<DistanceType>::max());
+
+    if constexpr (is_rabitq_space_v<DistanceSpaceType>) {
+      job_->rabitq_search_solo(query,
+                               topk,
+                               ids.data(),
+                               distances.data(),
+                               SearchInfo{topk, budget},
+                               blocked_mask);
+    } else if (blocked_mask == nullptr) {
+      job_->search_solo(const_cast<DataType *>(query), ids.data(), distances.data(), topk, budget);
+    } else {
+      job_->search_solo(const_cast<DataType *>(query),
+                        ids.data(),
+                        SearchInfo{topk, budget},
+                        blocked_mask);
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] == std::numeric_limits<IDType>::max()) {
+          break;
+        }
+        distances[i] = exact_distance(query, ids[i]);
+      }
+    }
+
+    result.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (ids[i] == std::numeric_limits<IDType>::max()) {
+        break;
+      }
+      result.push_back({ids[i], distances[i]});
+    }
+    return result;
+  }
+
+  /** @brief Compute the exact distance between a query and one stored vector. */
+  [[nodiscard]] auto exact_distance(const DataType *query, IDType id) const -> DistanceType {
+    if constexpr (is_rabitq_space_v<DistanceSpaceType>) {
+      return job_->space_->get_dist_func()(query,
+                                           job_->space_->get_data_by_id(id),
+                                           job_->space_->get_dim());
+    } else if constexpr (std::is_same_v<DistanceSpaceType, BuildSpaceType>) {
+      auto &exact_space = job_->build_space_ == nullptr ? *job_->space_ : *job_->build_space_;
+      return exact_space.get_query_computer(query)(id);
+    } else {
+      return job_->build_space_->get_query_computer(query)(id);
+    }
+  }
+
+  /** @brief Run unfiltered vector search. */
   [[nodiscard]] auto execute_plain_search(const DataType *query,
                                           const SearchInfo &search_info) const
-      -> std::vector<SearchCandidate<IDType, DistanceType>> {
-    auto batch = backend_->search(VectorSearchRequest<DataType, IDType>{
-        .query_ = query,
-        .topk_ = search_info.topk_,
-        .candidate_budget_ = search_info.ef_,
-    });
-    return normalize_candidates(query, std::move(batch.candidates_), search_info.topk_, nullptr);
+      -> std::vector<Candidate> {
+    auto candidates = ann_search(query, search_info.topk_, search_info.ef_, nullptr);
+    return normalize_candidates(std::move(candidates), search_info.topk_, nullptr);
   }
 
   /**
    * @brief Expand unmasked ANN candidates, then batch-evaluate a high-pass scalar predicate.
    *
-   * Each retry starts a larger one-shot request because this strategy must also work with backends
-   * that do not expose a continuation cursor. Backend-reported distances are retained unless the
-   * backend explicitly declares them approximate; this preserves RaBitQ implicit reranking.
+   * Each retry starts a larger one-shot request so the strategy stays independent of any
+   * continuation cursor. Distances from the graph job are exact and kept as-is.
    */
   [[nodiscard]] auto execute_post_filter(const DataType *query,
                                          const SearchInfo &search_info,
                                          const MetadataFilterExecutor<IDType> &filter_executor,
                                          const char *search_name,
-                                         PlanStats &plan_stats) const
-      -> std::vector<SearchCandidate<IDType, DistanceType>> {
+                                         PlanStats &plan_stats) const -> std::vector<Candidate> {
     auto required = std::min<size_t>(search_info.topk_, filter_executor.indexed_count());
     if (required == 0) {
       return {};
     }
 
-    auto max_candidates =
-        std::min<size_t>(backend_->universe_size(), std::numeric_limits<uint32_t>::max());
+    auto max_candidates = std::min<size_t>(universe_size(), std::numeric_limits<uint32_t>::max());
     auto expected = static_cast<size_t>(std::ceil(
         (static_cast<double>(required) / plan_stats.pass_rate_) * kPostFilterOversamplingFactor));
     auto candidate_count = std::min(max_candidates, std::max<size_t>(search_info.topk_, expected));
@@ -383,16 +453,15 @@ class HybridSearchPlanner {
 
     for (uint32_t attempt = 0; attempt < kPostFilterMaxAttempts; ++attempt) {
       plan_stats.effective_ef_ = static_cast<uint32_t>(candidate_budget);
-      auto batch = backend_->search(VectorSearchRequest<DataType, IDType>{
-          .query_ = query,
-          .topk_ = static_cast<uint32_t>(candidate_count),
-          .candidate_budget_ = static_cast<uint32_t>(candidate_budget),
-      });
-      plan_stats.post_filter_candidates_examined_ += batch.candidates_.size();
+      auto candidates = ann_search(query,
+                                   static_cast<uint32_t>(candidate_count),
+                                   static_cast<uint32_t>(candidate_budget),
+                                   nullptr);
+      plan_stats.post_filter_candidates_examined_ += candidates.size();
 
       std::vector<IDType> candidate_ids;
-      candidate_ids.reserve(batch.candidates_.size());
-      for (const auto &candidate : batch.candidates_) {
+      candidate_ids.reserve(candidates.size());
+      for (const auto &candidate : candidates) {
         validate_candidate_id(candidate.id_);
         candidate_ids.push_back(candidate.id_);
       }
@@ -400,15 +469,10 @@ class HybridSearchPlanner {
       std::vector<uint8_t> matches;
       filter_executor.eval_offsets(candidate_ids, matches);
       BoundedCandidates result_pool(search_info.topk_);
-      for (size_t i = 0; i < batch.candidates_.size(); ++i) {
-        if (matches[i] == 0) {
-          continue;
+      for (size_t i = 0; i < candidates.size(); ++i) {
+        if (matches[i] != 0) {
+          result_pool.insert(candidates[i]);
         }
-        auto candidate = batch.candidates_[i];
-        if (backend_->capabilities().returns_approx_distance_) {
-          candidate.distance_ = backend_->exact_distance(query, candidate.id_);
-        }
-        result_pool.insert(std::move(candidate));
       }
       if (result_pool.size() >= required) {
         LOG_DEBUG("{}: post_filter candidates={}, retries={}, results={}",
@@ -448,49 +512,47 @@ class HybridSearchPlanner {
                                               const MetadataFilterExecutor<IDType> &filter_executor,
                                               const char *search_name,
                                               PlanStats &plan_stats) const
-      -> std::vector<SearchCandidate<IDType, DistanceType>> {
-    if (!backend_->capabilities().supports_candidate_cursor_) {
-      mark_fallback(plan_stats, Mode::kIndexedExact, "candidate_cursor_unsupported");
-      return execute_brute_force_filter(query, search_info.topk_, filter_executor, search_name);
-    }
-
-    auto cursor = backend_->open_cursor(VectorSearchRequest<DataType, IDType>{
-        .query_ = query,
-        .topk_ = search_info.topk_,
-        .candidate_budget_ = search_info.ef_,
-    });
-    if (cursor == nullptr) {
-      throw std::runtime_error("VectorSearchBackend returned a null candidate cursor");
+      -> std::vector<Candidate> {
+    auto iterator =
+        job_->make_vector_iterator(query, SearchInfo{search_info.topk_, search_info.ef_});
+    if (iterator == nullptr) {
+      throw std::runtime_error("GraphSearchJob returned a null candidate iterator");
     }
 
     BoundedCandidates result_pool(search_info.topk_);
+    std::vector<Candidate> batch;
     std::vector<IDType> candidate_ids;
     std::vector<uint8_t> matches;
     bool exhausted = false;
     while (result_pool.size() < search_info.topk_ && !exhausted) {
       auto batch_size = static_cast<size_t>(search_info.topk_ - result_pool.size());
-      auto batch = cursor->next_batch(batch_size);
-      exhausted = batch.exhausted_;
-      if (batch.candidates_.empty()) {
+      batch.clear();
+      while (batch.size() < batch_size) {
+        auto candidate = iterator->next();
+        if (!candidate.has_value()) {
+          exhausted = true;
+          break;
+        }
+        batch.push_back({candidate->id_, candidate->distance_});
+      }
+      if (!exhausted) {
+        exhausted = !iterator->has_next();
+      }
+      if (batch.empty()) {
         break;
       }
 
       candidate_ids.clear();
-      candidate_ids.reserve(batch.candidates_.size());
-      for (const auto &candidate : batch.candidates_) {
+      candidate_ids.reserve(batch.size());
+      for (const auto &candidate : batch) {
+        validate_candidate_id(candidate.id_);
         candidate_ids.push_back(candidate.id_);
       }
       filter_executor.eval_offsets(candidate_ids, matches);
-      for (size_t i = 0; i < batch.candidates_.size(); ++i) {
-        if (matches[i] == 0) {
-          continue;
+      for (size_t i = 0; i < batch.size(); ++i) {
+        if (matches[i] != 0) {
+          result_pool.insert(batch[i]);
         }
-        auto candidate = batch.candidates_[i];
-        validate_candidate_id(candidate.id_);
-        if (backend_->capabilities().returns_approx_distance_) {
-          candidate.distance_ = backend_->exact_distance(query, candidate.id_);
-        }
-        result_pool.insert(std::move(candidate));
       }
     }
     plan_stats.effective_ef_ = search_info.ef_;
@@ -507,7 +569,7 @@ class HybridSearchPlanner {
                                               const MetadataFilterExecutor<IDType> &filter_executor,
                                               const char *search_name,
                                               PlanStats &plan_stats) const
-      -> std::vector<SearchCandidate<IDType, DistanceType>> {
+      -> std::vector<Candidate> {
     auto bitset_result = filter_executor.build_blocked_bitset();
     plan_stats.matched_count_ = bitset_result.matched_count_;
     plan_stats.matched_count_known_ = true;
@@ -517,7 +579,7 @@ class HybridSearchPlanner {
       return {};
     }
 
-    if (bitset_result.matched_count_ == backend_->universe_size()) {
+    if (bitset_result.matched_count_ == universe_size()) {
       mark_fallback(plan_stats, Mode::kPlainSearch, "filter_matches_all");
       return execute_plain_search(query, search_info);
     }
@@ -525,23 +587,12 @@ class HybridSearchPlanner {
       mark_fallback(plan_stats, Mode::kIndexedExact, "brute_force_cost_threshold");
       return execute_brute_force_filter(query, search_info.topk_, filter_executor, search_name);
     }
-    if (!backend_->capabilities().supports_accept_mask_) {
-      mark_fallback(plan_stats, Mode::kIndexedExact, "accept_mask_unsupported");
-      return execute_brute_force_filter(query, search_info.topk_, filter_executor, search_name);
-    }
 
     auto adjusted = adjust_search_info(search_info, bitset_result.matched_count_, search_name);
     plan_stats.effective_ef_ = adjusted.ef_;
-    auto blocked = std::make_shared<DynamicBitset>(std::move(bitset_result.blocked_));
-    BlockedBitsetIdMask<IDType> accept_mask(std::move(blocked));
-    auto batch = backend_->search(VectorSearchRequest<DataType, IDType>{
-        .query_ = query,
-        .topk_ = adjusted.topk_,
-        .candidate_budget_ = adjusted.ef_,
-        .accept_mask_ = &accept_mask,
-    });
-    auto candidates =
-        normalize_candidates(query, std::move(batch.candidates_), search_info.topk_, &accept_mask);
+    const DynamicBitset &blocked = bitset_result.blocked_;
+    auto candidates = ann_search(query, adjusted.topk_, adjusted.ef_, &blocked);
+    candidates = normalize_candidates(std::move(candidates), search_info.topk_, &blocked);
     auto required = std::min<size_t>(search_info.topk_, bitset_result.matched_count_);
     if (candidates.size() < required) {
       mark_fallback(plan_stats, Mode::kIndexedExact, "ann_underfill");
@@ -550,31 +601,26 @@ class HybridSearchPlanner {
     return candidates;
   }
 
-  /** @brief Exact-rerank, validate and bound one backend candidate list. */
-  [[nodiscard]] auto normalize_candidates(
-      const DataType *query,
-      std::vector<SearchCandidate<IDType, DistanceType>> candidates,
-      size_t topk,
-      const IdMask<IDType> *accept_mask) const
-      -> std::vector<SearchCandidate<IDType, DistanceType>> {
+  /** @brief Validate, re-admit against the mask, and bound one candidate list. */
+  [[nodiscard]] auto normalize_candidates(std::vector<Candidate> candidates,
+                                          size_t topk,
+                                          const DynamicBitset *blocked_mask) const
+      -> std::vector<Candidate> {
     BoundedCandidates result(topk);
     for (auto &candidate : candidates) {
       validate_candidate_id(candidate.id_);
-      if (accept_mask != nullptr && !accept_mask->accepts(candidate.id_)) {
+      if (blocked_mask != nullptr && blocked_mask->get(static_cast<size_t>(candidate.id_))) {
         continue;
-      }
-      if (backend_->capabilities().returns_approx_distance_) {
-        candidate.distance_ = backend_->exact_distance(query, candidate.id_);
       }
       result.insert(std::move(candidate));
     }
     return result.take_ordered();
   }
 
-  /** @brief Reject backend results outside its declared internal-ID universe. */
+  /** @brief Reject graph results outside the internal-ID universe. */
   void validate_candidate_id(IDType id) const {
-    if (static_cast<size_t>(id) >= backend_->universe_size()) {
-      throw std::runtime_error("VectorSearchBackend returned an out-of-universe ID");
+    if (static_cast<size_t>(id) >= universe_size()) {
+      throw std::runtime_error("GraphSearchJob returned an out-of-universe ID");
     }
   }
 
@@ -582,7 +628,7 @@ class HybridSearchPlanner {
   [[nodiscard]] auto adjust_search_info(const SearchInfo &search_info,
                                         size_t matched_count,
                                         const char *search_name) const -> SearchInfo {
-    auto data_count = backend_->universe_size();
+    auto data_count = universe_size();
     if (matched_count == 0 || matched_count >= data_count) {
       return search_info;
     }
@@ -609,7 +655,7 @@ class HybridSearchPlanner {
     if (matched_count == 0) {
       return false;
     }
-    auto total_count = backend_->universe_size();
+    auto total_count = universe_size();
     auto topk = static_cast<size_t>(search_info.topk_);
     if (topk >= static_cast<size_t>(static_cast<double>(total_count) * kBFTopkThreshold)) {
       return true;
@@ -622,15 +668,13 @@ class HybridSearchPlanner {
     return topk >= static_cast<size_t>(static_cast<double>(matched_count) * kBFTopkThreshold);
   }
 
-  /** @brief Return whether known selectivity and backend behavior favor post-filter execution. */
+  /** @brief Return whether known selectivity favors post-filter execution. */
   [[nodiscard]] auto should_use_post_filter(size_t matched_count) const -> bool {
-    auto data_count = backend_->universe_size();
-    if (!backend_->capabilities().supports_candidate_expansion_ || data_count == 0 ||
-        matched_count >= data_count) {
+    auto data_count = universe_size();
+    if (data_count == 0 || matched_count >= data_count) {
       return false;
     }
-    auto pass_rate =
-        static_cast<double>(matched_count) / static_cast<double>(backend_->universe_size());
+    auto pass_rate = static_cast<double>(matched_count) / static_cast<double>(data_count);
     return pass_rate >= kPostFilterPassRateThreshold;
   }
 
@@ -651,7 +695,7 @@ class HybridSearchPlanner {
                                                     static_cast<double>(stats.data_count_);
   }
 
-  std::shared_ptr<Backend> backend_;  ///< Vector-only execution contract used by every strategy.
+  std::shared_ptr<Job> job_;  ///< Graph search job driven by every strategy.
 };
 
 }  // namespace alaya
