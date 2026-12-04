@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-04
+
+### Added
+- `Collection.fit()` builds a collection from columnar data (vectors plus
+  optional item IDs, documents and metadata) in one call; the first `insert()`
+  batch now goes through it. `alayalite.utils.load_npy_jsonl_dataset()` reads a
+  `.npy` vector file and a JSON-lines payload file into a `ColumnarDataset` that
+  `fit()` accepts. (#116)
+- `Collection.get_embeddings_by_id()` returns the stored vector of each item ID
+  in the order given; unknown or deleted IDs raise `KeyError`. With the cosine
+  metric the stored vectors are normalized. (#70)
+
+### Changed
+- Hybrid queries whose metadata filter combines conditions with AND, OR or NOT
+  are resolved from the scalar secondary indexes by set operations instead of
+  scanning every record. On 200k rows a filtered query takes 0.4-57 ms instead
+  of about 160 ms, with the same recall. (#118)
+- Integer item IDs are converted to strings on every insert path, so `1` and
+  `"1"` name the same record whether they are given to `fit()` or to a later
+  `insert()` or `upsert()`. (#116)
+
+### Fixed
+- Reopening a collection after a crash no longer brings back the old vector of
+  an item upserted after the last snapshot. Every load now restores RocksDB from
+  the snapshot before replaying the WAL, copying it into a staging directory
+  and swapping it in through a backup, so a failed restore leaves a valid
+  directory. (#117)
+- NOT filters served from the secondary indexes no longer return deleted rows.
+  (#118)
+- A failed first `insert()` or `fit()` (for example on a duplicate item ID) no
+  longer leaves the collection unusable; the next insert can retry. (#116)
+- Index keys whose ID suffix exceeds the ID type raise `std::out_of_range`
+  instead of wrapping around. (#118)
+
 ## [1.0.6] - 2026-12-04
 
 ### Changed
@@ -389,7 +423,8 @@ First stable release of AlayaLite. Highlights since the 0.1.x alpha line:
 - RAG components (embedders, chunkers)
 - Basic CI/CD pipeline
 
-[Unreleased]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.6...HEAD
+[Unreleased]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.7...HEAD
+[1.0.7]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.3...v1.0.4
