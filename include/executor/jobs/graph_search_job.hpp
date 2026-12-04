@@ -257,7 +257,7 @@ struct GraphSearchJob {
    * @param topk Number of results to return
    * @param dist_compute Distance computer from build space
    */
-  void rerank(const LinearPool<DistanceType, IDType> &src,
+  void rerank(const SearchBuffer<DistanceType, IDType> &src,
               IDType *desc,
               uint32_t topk,
               auto dist_compute) {
@@ -303,7 +303,7 @@ struct GraphSearchJob {
    * @param topk Number of results to return
    * @param dist_compute Distance computer from build space
    */
-  void rerank(const LinearPool<DistanceType, IDType> &src,
+  void rerank(const SearchBuffer<DistanceType, IDType> &src,
               IDType *desc,
               DistanceType *distances,
               uint32_t topk,
@@ -508,8 +508,9 @@ struct GraphSearchJob {
     auto *gr = graph_.get();
 
     auto query_computer = sp->get_query_computer(query);
-    LinearPool<DistanceType, IDType> pool(sp->get_data_num(), ef);
-    gr->initialize_search(pool, query_computer);
+    SearchBuffer<DistanceType, IDType> pool(ef);
+    DenseVisitedSet visited(sp->get_data_num());
+    gr->initialize_search(pool, visited, query_computer);
 
     sp->prefetch_by_address(query);
 
@@ -526,10 +527,10 @@ struct GraphSearchJob {
           break;
         }
 
-        if (pool.vis_.get(v)) {
+        if (visited.get(v)) {
           continue;
         }
-        pool.vis_.set(v);
+        visited.set(v);
 
         sp->prefetch_by_id(v);
         co_await std::suspend_always{};
@@ -575,8 +576,9 @@ struct GraphSearchJob {
     auto *gr = graph_.get();
 
     auto query_computer = sp->get_query_computer(query);
-    LinearPool<DistanceType, IDType> pool(sp->get_data_num(), ef);
-    gr->initialize_search(pool, query_computer);
+    SearchBuffer<DistanceType, IDType> pool(ef);
+    DenseVisitedSet visited(sp->get_data_num());
+    gr->initialize_search(pool, visited, query_computer);
 
     sp->prefetch_by_address(query);
 
@@ -593,10 +595,10 @@ struct GraphSearchJob {
           break;
         }
 
-        if (pool.vis_.get(v)) {
+        if (visited.get(v)) {
           continue;
         }
-        pool.vis_.set(v);
+        visited.set(v);
 
         sp->prefetch_by_id(v);
         co_await std::suspend_always{};
@@ -642,8 +644,9 @@ struct GraphSearchJob {
     auto *gr = graph_.get();
 
     auto query_computer = sp->get_query_computer(query);
-    LinearPool<DistanceType, IDType> pool(sp->get_data_num(), ef);
-    gr->initialize_search(pool, query_computer);
+    SearchBuffer<DistanceType, IDType> pool(ef);
+    DenseVisitedSet visited(sp->get_data_num());
+    gr->initialize_search(pool, visited, query_computer);
 
     while (pool.has_next()) {
       auto u = pool.pop();
@@ -654,10 +657,10 @@ struct GraphSearchJob {
           break;
         }
 
-        if (pool.vis_.get(v)) {
+        if (visited.get(v)) {
           continue;
         }
-        pool.vis_.set(v);
+        visited.set(v);
 
         auto jump_prefetch = i + 3;
         if (jump_prefetch < gr->max_nbrs_) {
@@ -708,8 +711,9 @@ struct GraphSearchJob {
     auto *gr = graph_.get();
 
     auto query_computer = sp->get_query_computer(query);
-    LinearPool<DistanceType, IDType> pool(sp->get_data_num(), ef);
-    gr->initialize_search(pool, query_computer);
+    SearchBuffer<DistanceType, IDType> pool(ef);
+    DenseVisitedSet visited(sp->get_data_num());
+    gr->initialize_search(pool, visited, query_computer);
 
     while (pool.has_next()) {
       auto u = pool.pop();
@@ -720,10 +724,10 @@ struct GraphSearchJob {
           break;
         }
 
-        if (pool.vis_.get(v)) {
+        if (visited.get(v)) {
           continue;
         }
-        pool.vis_.set(v);
+        visited.set(v);
 
         auto jump_prefetch = i + 3;
         if (jump_prefetch < gr->max_nbrs_) {
@@ -758,17 +762,18 @@ struct GraphSearchJob {
     auto *sp = space_.get();
     auto *gr = graph_.get();
     auto query_computer = sp->get_query_computer(query);
-    LinearPool<DistanceType, IDType> pool(sp->get_data_num(), ef);
-    gr->initialize_search(pool, query_computer);
+    SearchBuffer<DistanceType, IDType> pool(ef);
+    DenseVisitedSet visited(sp->get_data_num());
+    gr->initialize_search(pool, visited, query_computer);
 
     while (pool.has_next()) {
       auto u = pool.pop();
       if (job_context_->removed_node_nbrs_.count(u)) {
         for (auto &second_hop_nbr : job_context_->removed_node_nbrs_.at(u)) {
-          if (pool.vis_.get(second_hop_nbr)) {
+          if (visited.get(second_hop_nbr)) {
             continue;
           }
-          pool.vis_.set(second_hop_nbr);
+          visited.set(second_hop_nbr);
           auto dist = query_computer(second_hop_nbr);
           pool.insert(second_hop_nbr, dist);
         }
@@ -781,10 +786,10 @@ struct GraphSearchJob {
           break;
         }
 
-        if (pool.vis_.get(v)) {
+        if (visited.get(v)) {
           continue;
         }
-        pool.vis_.set(v);
+        visited.set(v);
 
         auto jump_prefetch = i + 3;
         if (jump_prefetch < gr->max_nbrs_) {

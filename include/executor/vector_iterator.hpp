@@ -78,10 +78,11 @@ class GraphVectorIterator final : public VectorIterator<IDType, DistanceType> {
         build_space_(std::move(build_space)),
         graph_(std::move(graph)),
         search_qc_(space_->get_query_computer(query)),
-        search_pool_(space_->get_data_num(), static_cast<int>(ef)),
+        search_pool_(ef),
+        visited_(space_->get_data_num()),
         blocked_mask_(blocked_mask) {
     exact_qc_ = make_exact_qc(space_, build_space_, query);
-    graph_->initialize_search(search_pool_, search_qc_);
+    graph_->initialize_search(search_pool_, visited_, search_qc_);
   }
 
   [[nodiscard]] auto has_next() -> bool override { return prepare_next(); }
@@ -125,10 +126,10 @@ class GraphVectorIterator final : public VectorIterator<IDType, DistanceType> {
           break;
         }
 
-        if (search_pool_.vis_.get(neighbor)) {
+        if (visited_.get(neighbor)) {
           continue;
         }
-        search_pool_.vis_.set(neighbor);
+        visited_.set(neighbor);
 
         auto prefetch_index = i + 3;
         if (prefetch_index < graph->max_nbrs_) {
@@ -157,7 +158,8 @@ class GraphVectorIterator final : public VectorIterator<IDType, DistanceType> {
   std::shared_ptr<Graph<DataType, IDType>> graph_;
   SearchQC search_qc_;
   std::unique_ptr<ExactQC> exact_qc_;
-  LinearPool<DistanceType, IDType> search_pool_;
+  SearchBuffer<DistanceType, IDType> search_pool_;
+  DenseVisitedSet visited_;
   const DynamicBitset *blocked_mask_ = nullptr;
   std::optional<VectorCandidate<IDType, DistanceType>> pending_candidate_;
 };
