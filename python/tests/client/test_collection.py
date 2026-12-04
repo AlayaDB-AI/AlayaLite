@@ -305,6 +305,51 @@ class TestCollection(unittest.TestCase):
         self.assertEqual(len(result["id"]), 1)
         self.assertEqual(result["document"][0], "Document 1")
 
+    def test_get_embeddings_by_id_follows_input_order(self):
+        """Embeddings come back in the order of the requested IDs, across both insert paths."""
+        self.collection.insert(
+            [
+                ("a", "doc-a", np.array([1.0, 0.0, 0.0], dtype=np.float32), {}),
+                ("b", "doc-b", np.array([0.0, 1.0, 0.0], dtype=np.float32), {}),
+            ]
+        )
+        self.collection.insert([("c", "doc-c", np.array([0.0, 0.0, 1.0], dtype=np.float32), {})])
+
+        got = self.collection.get_embeddings_by_id(["c", "a", "b", "a"])
+
+        np.testing.assert_allclose(got, [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+        self.assertTrue(all(isinstance(vec, list) for vec in got))
+
+    def test_get_embeddings_by_id_rejects_missing_and_deleted_ids(self):
+        """Unknown and deleted IDs raise KeyError naming them."""
+        self.collection.insert(
+            [
+                ("a", "doc-a", np.array([1.0, 0.0], dtype=np.float32), {}),
+                ("b", "doc-b", np.array([0.0, 1.0], dtype=np.float32), {}),
+            ]
+        )
+        self.collection.delete_by_id(["b"])
+
+        with self.assertRaisesRegex(KeyError, "b.*not-there|not-there.*b"):
+            self.collection.get_embeddings_by_id(["a", "b", "not-there"])
+
+    def test_get_embeddings_by_id_before_insert(self):
+        """An empty request needs no index; any other request before the first insert raises."""
+        self.assertEqual(self.collection.get_embeddings_by_id([]), [])
+        with self.assertRaises(RuntimeError):
+            self.collection.get_embeddings_by_id(["a"])
+
+    def test_get_embeddings_by_id_returns_normalized_vectors_for_cosine(self):
+        """With the cosine metric the stored, normalized vector is returned."""
+        params = self._collection_params(metric="cosine", capacity=10)
+        collection = self._create_collection("test_collection_cosine_embeddings", params)
+        vector = np.array([3.0, 4.0], dtype=np.float32)
+        collection.insert([("a", "doc-a", vector, {})])
+
+        got = collection.get_embeddings_by_id(["a"])
+
+        np.testing.assert_allclose(got[0], normalize_vectors_for_cosine_metric(vector, "cosine"), rtol=1e-6)
+
     def test_delete_by_filter(self):
         """Test deleting items based on a metadata filter."""
         items = [

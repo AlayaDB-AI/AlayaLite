@@ -404,6 +404,39 @@ class Collection:
 
         return results
 
+    def get_embeddings_by_id(self, ids: List[str]) -> List[list]:
+        """
+        Gets the stored embeddings of items by their item IDs, in the order given.
+
+        With the cosine metric the collection stores normalized vectors, so the
+        embeddings come back normalized.
+
+        Args:
+            ids: Item IDs, as passed to insert().
+
+        Returns:
+            One embedding per ID, as a list of numbers in the collection's data type.
+
+        Raises:
+            RuntimeError: If nothing has been inserted yet.
+            KeyError: If any ID is not in the collection; the message lists them.
+        """
+        if not ids:
+            return []
+
+        cpp_index = self._get_cpp_index()
+        internal_ids = []
+        missing = []
+        for item_id in ids:
+            try:
+                internal_ids.append(cpp_index.get_scalar_data_by_item_id(item_id)["internal_id"])
+            except RuntimeError:
+                missing.append(item_id)
+        if missing:
+            raise KeyError(f"Item IDs not in the collection: {missing}")
+
+        return [cpp_index.get_data_by_id(internal_id).tolist() for internal_id in internal_ids]
+
     def delete_by_filter(self, metadata_filter: dict, batch_size: int = 1000) -> int:
         """
         Deletes items from the collection based on a metadata filter.
