@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -143,12 +144,19 @@ inline auto extract_id_from_key(const std::string &key) -> IDType {
     throw std::invalid_argument("index key missing numeric id suffix");
   }
   IDType value = 0;
+  constexpr IDType kMaxId = std::numeric_limits<IDType>::max();
   for (size_t i = last_underscore + 1; i < key.size(); ++i) {
     auto ch = key[i];
     if (ch < '0' || ch > '9') {
       throw std::invalid_argument("index key has non-numeric id suffix");
     }
-    value = static_cast<IDType>((value * 10) + static_cast<IDType>(ch - '0'));
+    auto digit = static_cast<IDType>(ch - '0');
+    // Reject suffixes that would wrap IDType, matching the std::out_of_range the
+    // previous std::stoull-based parser raised instead of silently truncating.
+    if (value > (kMaxId - digit) / 10) {
+      throw std::out_of_range("index key id suffix overflows IDType");
+    }
+    value = static_cast<IDType>((value * 10) + digit);
   }
   return value;
 }
