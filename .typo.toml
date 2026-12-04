@@ -1,6 +1,14 @@
 [files]
 # exclude file list
-extend-exclude = []
+# cmake/vendor/ holds pinned third-party files (conan_provider.cmake); keep them
+# byte-identical to upstream, typos included.
+extend-exclude = ["cmake/vendor/"]
 
 [default.extend-words]
 secon = "secon" # keep don't change it
+Rabit = "Rabit"
+PN = "PN"
+nd = "nd"
+thr = "thr"
+ba = "ba"
+po = "po"

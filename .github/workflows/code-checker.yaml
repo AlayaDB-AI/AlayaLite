@@ -1,6 +1,16 @@
 ---
 name       : CI
-on         : [push, pull_request]
+on         :
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_integration:
+        description: Run integration tests (requires self-hosted runner with LASER build)
+        required: false
+        default: 'false'
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -10,12 +20,20 @@ jobs       :
   commit-format-check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Only meaningful on pull_request: it gates new contributions against the
+    # Conventional-Commits-with-scope rule. push events to main are typically
+    # squash-merge artifacts or maintainer force-pushes that already passed PR
+    # review; re-checking the full push range (which on force-push includes
+    # historical squash commits like `feat: ...(#67)` predating the scope
+    # rule) just blocks the merge without surfacing a real issue.
+    if: github.event_name == 'pull_request'
     steps:
     - uses: actions/checkout@v4
     - uses: gsactions/commit-message-checker@v2
       with:
-        pattern: '^(feat|fix|docs|style|refactor|chore|perf|test|build|ci|revert)(\(\S+\))?: .+'
-        error: Invalid commit type
+        pattern: '^(feat|fix|docs|style|refactor|chore|perf|test|build|ci|revert)\(\S+\): .+'
+        error: 'Commit message must follow Conventional Commits with a required (scope), e.g. feat(laser): warmup fix. See
+          CONTRIBUTING.md.'
         excludeDescription: 'true'
         excludeTitle: 'false'
         checkAllCommitMessages: 'true'
@@ -34,93 +52,41 @@ jobs       :
       with:
         config: ./.typo.toml
 
-  py-format-check:
+  # Python formatting (ruff) and lint (ruff, pylint) run in the pre-commit
+  # workflow, at the versions pinned in .pre-commit-config.yaml, so CI and
+  # `make lint` always agree.
+
+  codegen-drift-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-    - uses: actions/checkout@v4
-    - uses: astral-sh/ruff-action@v3
-
-    - name: Format code with Ruff
-      uses: astral-sh/ruff-action@v3
-      with:
-        args: format
-
-    - name: Lint code with Ruff
-      uses: astral-sh/ruff-action@v3
-      with:
-        args: check
-
-
-  py-lint-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
     - uses: actions/checkout@v4
 
-    - name: Restore Caches
-      uses: ./.github/actions/cache-restore
-
     - name: Install uv
       uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+        cache-dependency-glob: uv.lock
 
-    - name: Analysing the code with pylint
+    - name: Verify dispatch codegen is up to date
       run: |
-        uvx pylint --rcfile=./python/.pylintrc \
-          ./examples/**/*.py \
-          ./python/src/alayalite/**/*.py \
-          ./python/tests/**/*.py
+        uv run --no-project --with pyyaml --with jinja2 python tools/codegen/gen.py
+        git diff --exit-code -- python/include/dispatch_generated.hpp python/tests/client/_dispatch_matrix_params.py
 
-  py-unit-test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  py-integration-test:
+    runs-on: [self-hosted, laser]
+    if: github.event_name == 'workflow_dispatch' && inputs.run_integration
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
 
-    - name: Restore Caches
-      uses: ./.github/actions/cache-restore
-
-    - name: Install uv
-        # if: runner.os == 'macOS'
-      uses: astral-sh/setup-uv@v5
-
-    - name: Run Python unit tests
-      run: |
-        uv sync --dev
-        uv run pytest
-
-
-  codecov:
-    runs-on: ubuntu-latest
-    steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 2
-
-    - name: Restore Caches
-      uses: ./.github/actions/cache-restore
-      with:
-        build-type: Debug
-
     - name: Install uv
       uses: astral-sh/setup-uv@v5
-
-    - name: Install dependencies
-      run: pip install pytest pytest-cov conan && sudo apt-get install -y lcov
-
-    - name: Run python code coverage
-      run: |
-        uv sync --dev
-        uv run pytest --cov --cov-branch --cov-report=xml
-
-    - name: Run c++ code coverage
-      run: bash scripts/ci/codecov/gnu_codecoverage.sh
-
-    - name: Upload results to Codecov
-      uses: codecov/codecov-action@v5
       with:
-        files: |
-          coverage.xml
-          coverage_c++.info
-        token: ${{ secrets.CODECOV_TOKEN }}
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+
+    - name: Run Python integration tests
+      run: |
+        uv sync --dev --group laser --locked
+        uv run pytest -m integration -v

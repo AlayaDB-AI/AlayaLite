@@ -1,20 +1,8 @@
-/*
- * Copyright 2025 AlayaDB.AI
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: 2025 AlayaDB.AI
+//
+// SPDX-License-Identifier: AGPL-3.0-only
 
-#if defined(__linex__)
+#if defined(__linux__)
 #include <gtest/gtest.h>
 #include <atomic>
 #include <filesystem>
@@ -54,7 +42,9 @@ class HNSWCoroutineTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    scheduler_->join();  // Ensure all tasks are processed
+    if (scheduler_) {
+      scheduler_->join();  // Ensure all tasks are processed
+    }
   }
 
   std::filesystem::path dir_name_ = "/home/zijian/zijian/AlayaLite/build/bin/siftsmall";
@@ -91,18 +81,20 @@ TEST_F(HNSWCoroutineTest, CoroutineSearch) {
   auto search_task = [&](uint32_t query_id) -> task<> {
     auto search_job = std::make_shared<GraphSearchJob<RawSpace<>>>(space_, graph_);
     auto query = queries_.data() + query_id * dim_;
-    std::vector<uint32_t> ids(k_);
+    std::vector<uint32_t> ids(k_);  // Now returns topk directly
 
     LOG_INFO("Starting search task {}", query_id);
     co_await scheduler_->schedule();
 
     LOG_INFO("Resumed search task {}", query_id);
 
-    search_job->search_solo(query, k_, ids.data(), kEf);
+    // New interface: search_solo(query, ids, topk, ef) returns topk results
+    search_job->search_solo(query, ids.data(), k_, kEf);
     LOG_INFO("Search completed for task {}", query_id);
 
     {
       auto lock = co_await result_mutex.lock();
+      // search_solo now returns topk results directly
       results[query_id] = ids;
       completed_queries.fetch_add(1);
     }

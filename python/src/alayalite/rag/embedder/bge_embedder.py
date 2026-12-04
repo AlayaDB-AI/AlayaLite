@@ -1,24 +1,12 @@
-# Copyright 2025 AlayaDB.AI
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 """
 This module provides the BgeEmbedder class for creating embeddings using BAAI's BGE models.
 """
 
 from typing import List, Tuple
-
-from FlagEmbedding import BGEM3FlagModel
 
 from .base import BaseEmbedding
 
@@ -33,6 +21,13 @@ class BgeEmbedder(BaseEmbedding):
         Args:
             path (str): The model path or name for the BGE model.
         """
+        try:
+            from FlagEmbedding import BGEM3FlagModel  # pylint: disable=import-outside-toplevel
+        except ImportError as exc:
+            raise ImportError(
+                "BgeEmbedder requires the optional RAG dependencies; install with: pip install 'alayalite[rag]'"
+            ) from exc
+
         super().__init__(path)
         # For bge-m3, it is recommended to use BGEM3FlagModel.
         self.model = BGEM3FlagModel(model_name_or_path=self.path, use_fp16=False)

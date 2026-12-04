@@ -1,31 +1,14 @@
-# Copyright 2025 AlayaDB.AI
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 """
 This module provides factory functions to create and use various text chunkers.
 """
 
-import os
-import sys
-
-from rag.chunker.FixSizeChunker import FixSizeChunker
-from rag.chunker.SemanticChunker import SemanticChunker
-from rag.chunker.SentenceChunker import SentenceChunker
-
-# Add the parent directory to the system path to allow for package-level imports
-parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-sys.path.append(parent_dir)
+from .fix_size_chunker import FixSizeChunker
+from .semantic_chunker import SemanticChunker
+from .sentence_chunker import SentenceChunker
 
 
 def get_chunker(chunk_model="fix_size", chunksize=3, overlap=0, semantic_model="all-MiniLM-L6-v2"):
@@ -48,7 +31,6 @@ def chunker(docs, chunk_model="fix_size", chunksize=3, overlap=0, semantic_model
     Creates a chunker and applies it to the given documents.
     """
     chunker_instance = get_chunker(chunk_model, chunksize, overlap, semantic_model)
-    print(docs)
     return chunker_instance.chunking(docs)
 
 

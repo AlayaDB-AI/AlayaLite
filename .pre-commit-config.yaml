@@ -8,8 +8,10 @@ repos:
   rev: v0.12.2
   hooks:
   - id: ruff-format
+    exclude: ^python/tests/client/_dispatch_matrix_params\.py$
   - id: ruff-check
     args: [--fix]
+    exclude: ^python/tests/client/_dispatch_matrix_params\.py$
 
 #===========================================================================
 #                            PYTHON LINT HOOK
@@ -21,6 +23,7 @@ repos:
     args:
     - --rcfile=python/.pylintrc
     files: ^(examples|python/src/alayalite|python/tests)/.*\.py$
+    exclude: ^python/tests/client/_dispatch_matrix_params\.py$
 
 
 #===========================================================================
@@ -39,10 +42,11 @@ repos:
 - repo: https://github.com/pre-commit/pre-commit-hooks
   rev: v5.0.0
   hooks:
+  # cmake/vendor/ stays byte-identical to upstream (see cmake-format below).
   - id: trailing-whitespace
-    exclude: \.(yaml|yml)$
+    exclude: (\.(yaml|yml)$|^cmake/vendor/)
   - id: end-of-file-fixer
-    exclude: \.(yaml|yml)$
+    exclude: (\.(yaml|yml)$|^cmake/vendor/)
   - id: check-added-large-files
     args: [--maxkb=1000]
   - id: check-merge-conflict
@@ -56,6 +60,7 @@ repos:
   rev: v1.5.0
   hooks:
   - id: detect-secrets
+    args: [--baseline, .secrets.baseline]
 
 #===========================================================================
 #                            COMMIT MSG CHECK HOOK
@@ -65,7 +70,20 @@ repos:
   hooks:
   - id: conventional-pre-commit
     stages: [commit-msg]
-    args: [--strict, feat, fix, docs, style, refactor, chore, perf, test, build, ci, revert]
+    args:
+    - --strict
+    - --force-scope
+    - feat
+    - fix
+    - docs
+    - style
+    - refactor
+    - chore
+    - perf
+    - test
+    - build
+    - ci
+    - revert
 
 #===========================================================================
 #                            TYPOS CHECK
@@ -73,8 +91,10 @@ repos:
 - repo: https://github.com/crate-ci/typos
   rev: v1.36.1
   hooks:
+  # --force-exclude: pre-commit passes filenames explicitly, which would otherwise
+  # override the .typo.toml excludes (cmake/vendor/).
   - id: typos
-    args: [-c, .typo.toml]
+    args: [-c, .typo.toml, --force-exclude]
 
 
 #===========================================================================
@@ -83,8 +103,11 @@ repos:
 - repo: https://github.com/cheshirekow/cmake-format-precommit
   rev: v0.6.13
   hooks:
+  # cmake/vendor/ holds pinned third-party files (conan_provider.cmake); keep them byte-identical to upstream.
   - id: cmake-format
+    exclude: ^cmake/vendor/
   - id: cmake-lint
+    exclude: ^cmake/vendor/
 
 #===========================================================================
 #                            CLANG FORMAT HOOK
@@ -94,6 +117,7 @@ repos:
   hooks:
   - id: clang-format
     files: ^(include|python/include|python/src)/.*\.(c|cc|cpp|cxx|h|hpp|hxx|ipp)$
+    exclude: ^python/include/dispatch_generated\.hpp$
 
 #===========================================================================
 #                            CPPLINT HOOK
@@ -103,6 +127,7 @@ repos:
   hooks:
   - id: cpplint
     files: ^(include|python/include|python/src)/.*\.(c|cc|cpp|cxx|h|hpp|hxx|ipp)$
+    exclude: ^python/include/dispatch_generated\.hpp$
     args:
     - --linelength=100
 
@@ -130,3 +155,11 @@ repos:
     language: python
     files: (Makefile|\.(c|cc|cpp|cxx|h|hpp|hxx|ipp|py|yaml|yml|sh|cmake|txt))$
     exclude: ^(docs/|build/)
+
+#===========================================================================
+#                            REUSE LICENSE COMPLIANCE HOOK
+#===========================================================================
+- repo: https://codeberg.org/fsfe/reuse-tool
+  rev: v6.2.0
+  hooks:
+  - id: reuse

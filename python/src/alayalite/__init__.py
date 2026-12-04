@@ -1,16 +1,6 @@
-# Copyright 2025 AlayaDB.AI
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 """
 AlayaLite Python SDK.
@@ -21,12 +11,18 @@ to all key components like the Client, Collection, and utility functions.
 
 import warnings
 
+from . import diskann  # noqa: E402
+from ._alayalitepy import DiskCollection, MetricType  # noqa: E402
 from .client import Client  # noqa: E402
 from .collection import Collection  # noqa: E402
 from .index import Index  # noqa: E402
 from .utils import calc_gt, calc_recall, load_fvecs, load_ivecs  # noqa: E402
 
-# Ignore warnings related to "subnormal numbers"
+# The extension module is compiled with -Ofast (fast-math), so loading it enables flush-to-zero /
+# denormals-are-zero on the calling thread. numpy notices the changed FPU state and emits "smallest
+# subnormal ... is zero" UserWarnings from any later finfo() call anywhere in the process. The FTZ
+# side effect is expected and harmless for this workload; suppress exactly these two messages so
+# they don't spam applications embedding the SDK.
 warnings.filterwarnings(
     "ignore",
     message="The value of the smallest subnormal for <class 'numpy.float32'> type is zero.",
@@ -40,6 +36,9 @@ __all__ = [
     "Client",
     "Index",
     "Collection",
+    "DiskCollection",
+    "MetricType",
+    "diskann",
     # utils
     "load_fvecs",
     "load_ivecs",
@@ -47,4 +46,10 @@ __all__ = [
     "calc_gt",
 ]
 
-__version__ = "0.1.0"
+try:
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("alayalite")
+except PackageNotFoundError:  # pragma: no cover
+    __version__ = "0.0.0.dev"

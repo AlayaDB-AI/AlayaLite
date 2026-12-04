@@ -1,30 +1,32 @@
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
 import importlib
 import sys
-from typing import Generator
+from typing import AsyncGenerator
 
-import pytest
-from fastapi.testclient import TestClient
+import httpx
+import pytest_asyncio
 
 
-def _reload_app_module() -> TestClient:
-    # Remove loaded app.* modules so a fresh client is created with current env
+def _reload_app_module():
+    # Remove loaded app.* modules so a fresh app is created with current env
     for name in list(sys.modules.keys()):
         if name == "app" or name.startswith("app."):
             del sys.modules[name]
     app_module = importlib.import_module("app.main")
-    return TestClient(app_module.app)
+    return app_module.app
 
 
-@pytest.fixture()
-def fresh_client(tmp_path, monkeypatch) -> Generator[TestClient, None, None]:
+@pytest_asyncio.fixture()
+async def fresh_client(tmp_path, monkeypatch) -> AsyncGenerator[httpx.AsyncClient, None]:
     # Isolate storage into a temp directory for this test
     monkeypatch.setenv("ALAYALITE_DATA_DIR", str(tmp_path))
-    client = _reload_app_module()
-    try:
+    # Set RocksDB directory to tmp_path for test isolation
+    rocksdb_dir = str(tmp_path / "RocksDB")
+    monkeypatch.setenv("ALAYALITE_ROCKSDB_DIR", rocksdb_dir)
+    app = _reload_app_module()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         yield client
-    finally:
-        # Best-effort cleanup of created data in tmp_path
-        for entry in tmp_path.iterdir():
-            if entry.is_dir():
-                for _ in entry.iterdir():
-                    pass  # tmp path will be cleaned by pytest

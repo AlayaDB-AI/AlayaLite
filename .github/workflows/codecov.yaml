@@ -1,0 +1,172 @@
+---
+name: Codecov
+on  :
+  workflow_dispatch:
+  pull_request:
+    paths:
+    - include/**
+    - tests/**
+    - python/src/**
+    - python/tests/**
+    - app/**
+    - app/tests/**
+    - CMakeLists.txt
+    - Makefile
+    - pyproject.toml
+    - python/CMakeLists.txt
+    - cmake/**
+    - scripts/ci/codecov/**
+    - codecov.yml
+  push:
+    branches: [main]
+    paths:
+    - include/**
+    - tests/**
+    - python/src/**
+    - python/tests/**
+    - app/**
+    - app/tests/**
+    - CMakeLists.txt
+    - Makefile
+    - pyproject.toml
+    - python/CMakeLists.txt
+    - cmake/**
+    - scripts/ci/codecov/**
+    - codecov.yml
+
+jobs:
+  codecov-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+
+    - name: Restore Conan cache
+      id: conan-cache
+      uses: ./.github/actions/cache-restore
+      with:
+        build-type: Release
+        target-arch: ${{ runner.arch }}
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+
+    - name: Restore compiler cache
+      uses: hendrikmuhs/ccache-action@v1
+      with:
+        key: >-
+          codecov-python-portable-v3-${{ runner.os }}-${{ runner.arch }}-Release-${{ hashFiles('CMakeLists.txt',
+          'python/CMakeLists.txt', 'conanfile.py', 'cmake/**/*.cmake') }}
+        restore-keys: |
+          codecov-python-portable-v3-${{ runner.os }}-${{ runner.arch }}-Release-
+          py-unit-portable-v2-${{ runner.os }}-${{ runner.arch }}-Release-
+
+    - name: Install system dependencies
+      run: sudo apt-get install -y gdb libaio-dev
+
+    - name: Build Python coverage environment
+      run: |
+        export CMAKE_ARGS="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DALAYA_NATIVE_ARCH=OFF"
+        uv sync --dev --locked
+
+    - name: Save Conan cache
+      if: steps.conan-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: ./.github/actions/cache-restore
+      with:
+        mode: save
+        build-type: Release
+        target-arch: ${{ runner.arch }}
+
+    - name: Run python code coverage
+      env:
+        PYTHONFAULTHANDLER: '1'
+      run: bash scripts/ci/codecov/python_coverage_with_crash_diagnostics.sh
+
+    - name: Upload Python crash diagnostics
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: python-crash-diagnostics
+        path: |
+          core.*
+          pytest-crash.log
+          coverage.xml
+          .venv/lib/python*/site-packages/alayalite/_alayalitepy*.so
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Upload Python coverage to Codecov
+      continue-on-error: true
+      uses: codecov/codecov-action@v5
+      with:
+        files: coverage.xml
+        flags: python
+        token: ${{ secrets.CODECOV_TOKEN }}
+
+  codecov-cpp:
+    # Pinned: ubuntu-latest became 26.04, whose lcov 2.4 rejects this job's
+    # gcc-13 trace file as inconsistent; 24.04 ships lcov 2.0.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BUILD_JOBS: 2
+      CTEST_JOBS: 1
+      CTEST_LABELS: unit|storage|recovery|simd|space|utils
+      OMP_NUM_THREADS: 1
+      ALAYA_MAX_THREADS: 1
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+
+    - name: Restore Conan cache
+      id: conan-cache
+      uses: ./.github/actions/cache-restore
+      with:
+        build-type: Debug
+        target-arch: ${{ runner.arch }}
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+
+    - name: Restore compiler cache
+      uses: hendrikmuhs/ccache-action@v1
+      with:
+        key: >-
+          codecov-cpp-portable-v2-${{ runner.os }}-${{ runner.arch }}-Debug-${{ hashFiles('CMakeLists.txt',
+          'tests/CMakeLists.txt', 'conanfile.py', 'cmake/**/*.cmake', 'scripts/ci/codecov/gnu_codecoverage.sh') }}
+        restore-keys: |
+          codecov-cpp-portable-v2-${{ runner.os }}-${{ runner.arch }}-Debug-
+
+    - name: Install system dependencies
+      run: sudo apt-get install -y lcov libaio-dev
+
+    - name: Run c++ code coverage
+      run: CMAKE_CXX_COMPILER_LAUNCHER=ccache bash scripts/ci/codecov/gnu_codecoverage.sh
+
+    - name: Save Conan cache
+      if: steps.conan-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: ./.github/actions/cache-restore
+      with:
+        mode: save
+        build-type: Debug
+        target-arch: ${{ runner.arch }}
+
+    - name: Upload C++ coverage to Codecov
+      uses: codecov/codecov-action@v5
+      with:
+        files: coverage_c++.info
+        flags: cpp
+        token: ${{ secrets.CODECOV_TOKEN }}

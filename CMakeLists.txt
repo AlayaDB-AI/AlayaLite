@@ -1,10 +1,32 @@
-cmake_minimum_required(VERSION 3.15...3.31)
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
+#
+# SPDX-License-Identifier: AGPL-3.0-only
 
-# Project definition
-set(PROJECT_NAME AlayaLite)
-project(${PROJECT_NAME} LANGUAGES CXX)
+# AlayaLite - header-only vector database core with a pybind11 extension module.
+#
+# cmake-format: off
+# This file only orchestrates; each concern lives in cmake/:
+#   AlayaConan.cmake        Conan dependency provider registration (must precede project())
+#   AlayaOptions.cmake      every user-facing switch + option validation
+#   AlayaPreflight.cmake    early, actionable environment checks (compiler floor, Python headers)
+#   AlayaToolchain.cmake    C++ standard, ccache, fast linkers, sanitizer detection
+#   AlayaFlags.cmake        compile flags as the linkable alaya_build_flags INTERFACE target
+#   AlayaDependencies.cmake find_package for all third-party libs (THIRD_PARTY_LIBS)
+#   AlayaLaser.cmake        LASER disk-index backend wiring (alaya_laser INTERFACE target)
+#   AlayaTesting.cmake      alaya_cc_target / alaya_add_test helpers used by tests/*
+# cmake-format: on
+#
+# Quick start (dev): cmake --preset release && cmake --build --preset release && ctest --preset release The same tree
+# also configures with a plain `cmake -B build/Release -DCMAKE_BUILD_TYPE=Release` (CI does), and is driven by
+# scikit-build-core for wheel builds (see pyproject.toml). The 3.24 floor comes from the Conan dependency provider
+# (CMAKE_PROJECT_TOP_LEVEL_INCLUDES).
 
-# Default build type
+cmake_minimum_required(VERSION 3.24...3.31)
+
+include(cmake/AlayaConan.cmake)
+
+project(AlayaLite LANGUAGES CXX)
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE
       Release
@@ -12,72 +34,38 @@ if(NOT CMAKE_BUILD_TYPE)
   )
 endif()
 
-# Include utility functions
-include(cmake/PrintSummary.cmake)
+include(cmake/AlayaOptions.cmake)
+include(cmake/AlayaPreflight.cmake)
+alaya_preflight()
+
+include(cmake/AlayaToolchain.cmake)
+include(cmake/AlayaFlags.cmake)
+include(cmake/AlayaDependencies.cmake)
+include(cmake/AlayaDiskANN.cmake)
+include(cmake/AlayaLaser.cmake)
 include(cmake/Codecov.cmake)
+include(cmake/PrintSummary.cmake)
 
-option(ENABLE_COVERAGE "Enable code coverage instrumentation" OFF)
-option(BUILD_TESTING "Build tests" OFF)
-
-# ============================================================================
-# 1. C++ STANDARD AND COMPILER CONFIGURATION
-# ============================================================================
-
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-if(MSVC)
-  add_compile_options(/EHsc /utf-8 /O2)
-else()
-  add_compile_options(-Wall -Ofast)
-endif()
-
-# ============================================================================
-# 1. Dependency Management (Auto Conan Setup)
-# ============================================================================
-include(cmake/ConanSetup.cmake)
-if(APPLE)
-  file(GLOB OPENMP_BREW_PATHS "/usr/local/opt/libomp" # Intel Mac
-       "/opt/homebrew/opt/libomp" # Apple Silicon
-  )
-  list(APPEND CMAKE_PREFIX_PATH ${OPENMP_BREW_PATHS})
-endif()
-find_package(concurrentqueue REQUIRED)
-find_package(pybind11 REQUIRED)
-find_package(spdlog REQUIRED)
-find_package(Eigen3 REQUIRED)
-find_package(OpenMP REQUIRED)
-
-set(THIRD_PARTY_LIBS spdlog::spdlog_header_only concurrentqueue::concurrentqueue Eigen3::Eigen OpenMP::OpenMP_CXX)
-
-if(UNIX AND NOT APPLE)
-  find_package(libcoro REQUIRED)
-  list(APPEND THIRD_PARTY_LIBS libcoro::libcoro)
-endif()
-
-# ============================================================================
-# PROJECT TARGETS
-# ============================================================================
-include_directories(${CMAKE_SOURCE_DIR}/include)
-
-add_library(${PROJECT_NAME} INTERFACE)
+# ---------------------------------------------------------------------------------------------------------------------
+# The core library: header-only, so an INTERFACE target carrying the include tree and the third-party link surface.
+# ---------------------------------------------------------------------------------------------------------------------
+add_library(AlayaLite INTERFACE)
 target_include_directories(
-  ${PROJECT_NAME} INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
+  AlayaLite INTERFACE $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(${PROJECT_NAME} INTERFACE ${THIRD_PARTY_LIBS})
-target_compile_features(${PROJECT_NAME} INTERFACE cxx_std_20)
+target_link_libraries(AlayaLite INTERFACE ${THIRD_PARTY_LIBS} alaya_diskann)
+target_compile_features(AlayaLite INTERFACE cxx_std_20)
 
-# ============================================================================
-# SUBDIRECTORIES
-# ============================================================================
 if(BUILD_TESTING)
   include(CTest)
-  find_package(GTest)
+  find_package(GTest REQUIRED)
   set(GTEST_LIBS GTest::gtest GTest::gtest_main)
+  include(cmake/AlayaTesting.cmake)
   add_subdirectory(tests)
 endif()
 
-add_subdirectory(python)
+if(BUILD_PYTHON)
+  add_subdirectory(python)
+endif()
+
 print_build_summary()

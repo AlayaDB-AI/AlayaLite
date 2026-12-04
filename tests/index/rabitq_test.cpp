@@ -1,18 +1,7 @@
-/*
- * Copyright 2025 AlayaDB.AI
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: 2025 AlayaDB.AI
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #include <fmt/core.h>
 #include <gtest/gtest.h>
 #include <cstddef>
@@ -99,15 +88,8 @@ TEST_F(RaBitQSiftSmallTest, SiftSmallQGTest) {  // for code coverage
       LOG_INFO("current ef in this round:{}", ef);
       for (uint32_t n = 0; n < ds_.query_num_; ++n) {
         timer.reset();
-#if defined(__AVX512F__)
         search_job->rabitq_search_solo(ds_.queries_.data() + (n * ds_.dim_), topk, results.data(),
                                        ef);
-#else
-        EXPECT_THROW(search_job->rabitq_search_solo(ds_.queries_.data() + (n * ds_.dim_), topk,
-                                                    results.data(), ef),
-                     std::runtime_error);
-        return;
-#endif
 
         total_time += timer.elapsed_us();
         // recall
@@ -135,5 +117,33 @@ TEST_F(RaBitQSiftSmallTest, SiftSmallQGTest) {  // for code coverage
   for (size_t i = 0; i < avg_qps.size(); ++i) {
     std::cout << efs[i] << '\t' << avg_qps[i] << '\t' << avg_recall[i] << '\n';
   }
+}
+
+TEST_F(RaBitQSiftSmallTest, InvalidParameterTest) {
+  std::filesystem::path index_file =
+      fmt::format("{}_rabitq.qg", config_.dir_.string() + "/siftsmall");
+  std::string_view path = index_file.native();
+
+  if (!std::filesystem::exists(index_file)) {
+    std::shared_ptr<alaya::RaBitQSpace<>> space =
+        std::make_shared<alaya::RaBitQSpace<>>(ds_.data_num_, ds_.dim_, MetricType::L2);
+    space->fit(ds_.data_.data(), ds_.data_num_);
+
+    auto qg = alaya::QGBuilder<RaBitQSpace<>>(space);
+    qg.build_graph();
+    space->save(path);
+  }
+
+  auto load_space = std::make_shared<alaya::RaBitQSpace<>>();
+  load_space->load(path);
+  auto search_job = std::make_unique<alaya::GraphSearchJob<RaBitQSpace<>>>(load_space, nullptr);
+
+  size_t topk = 10;
+  size_t ef = 5;  // ef < k, should throw exception
+  std::vector<IDType> results(topk);
+  auto query = ds_.queries_.data();
+
+  EXPECT_THROW(search_job->rabitq_search_solo(query, topk, results.data(), ef),
+               std::invalid_argument);
 }
 }  // namespace alaya

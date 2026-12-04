@@ -1,16 +1,6 @@
-# Copyright 2025 AlayaDB.AI
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 """
 This module provides the MultilingualEmbedder class for creating embeddings
@@ -18,9 +8,6 @@ using multilingual models from the transformers library.
 """
 
 from typing import List, Tuple
-
-import torch
-from transformers import AutoModel, AutoTokenizer
 
 from .base import BaseEmbedding
 
@@ -35,7 +22,17 @@ class MultilingualEmbedder(BaseEmbedding):
         Args:
             path (str): The model path or name for the multilingual transformer model.
         """
+        try:
+            import torch  # pylint: disable=import-outside-toplevel
+            from transformers import AutoModel, AutoTokenizer  # pylint: disable=import-outside-toplevel
+        except ImportError as exc:
+            raise ImportError(
+                "MultilingualEmbedder requires the optional RAG dependencies; "
+                "install with: pip install 'alayalite[rag]'"
+            ) from exc
+
         super().__init__(path)
+        self._torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(self.path)
         self.model = AutoModel.from_pretrained(self.path)
 
@@ -50,7 +47,7 @@ class MultilingualEmbedder(BaseEmbedding):
             Tuple[List[List[float]], int]: A tuple containing the list of embeddings and the embedding dimension.
         """
         batch_dict = self.tokenizer(texts, max_length=512, padding=True, truncation=True, return_tensors="pt")
-        with torch.no_grad():
+        with self._torch.no_grad():
             outputs = self.model(**batch_dict)
 
         attention_mask = batch_dict["attention_mask"]

@@ -1,26 +1,58 @@
-add_executable(fusion_graph_test ${CMAKE_CURRENT_SOURCE_DIR}/fusion_graph_test.cpp)
-add_executable(graph_test ${CMAKE_CURRENT_SOURCE_DIR}/graph_test.cpp)
-add_executable(hnsw_test ${CMAKE_CURRENT_SOURCE_DIR}/hnsw_test.cpp)
-add_executable(nndescent_test ${CMAKE_CURRENT_SOURCE_DIR}/nndescent_test.cpp)
-add_executable(nsg_test ${CMAKE_CURRENT_SOURCE_DIR}/nsg_test.cpp)
-add_executable(rabitq_test ${CMAKE_CURRENT_SOURCE_DIR}/rabitq_test.cpp)
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
+#
+# SPDX-License-Identifier: AGPL-3.0-only
 
-target_link_libraries(fusion_graph_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(graph_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(hnsw_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(nndescent_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(nsg_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(rabitq_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-add_coverage_to_target(fusion_graph_test)
-add_coverage_to_target(graph_test)
-add_coverage_to_target(hnsw_test)
-add_coverage_to_target(nndescent_test)
-add_coverage_to_target(nsg_test)
-add_coverage_to_target(rabitq_test)
+alaya_cc_target(
+  fusion_graph_test
+  GTEST
+  SRCS fusion_graph_test.cpp
+)
+alaya_cc_target(
+  graph_test
+  GTEST
+  SRCS graph_test.cpp
+)
+alaya_cc_target(
+  hnsw_test
+  GTEST
+  SRCS hnsw_test.cpp
+)
+alaya_cc_target(
+  nndescent_test
+  GTEST
+  SRCS nndescent_test.cpp
+)
+alaya_cc_target(
+  nsg_test
+  GTEST
+  SRCS nsg_test.cpp
+)
+alaya_cc_target(
+  rabitq_test
+  GTEST
+  SRCS rabitq_test.cpp
+)
+alaya_cc_target(
+  rabitq_performance_test
+  GTEST
+  SRCS rabitq_performance_test.cpp
+)
+alaya_cc_target(rabitq_benchmark SRCS rabitq_benchmark.cpp)
+# Built for CI coverage but not registered with ctest; run manually when profiling quantization hybrids.
+alaya_cc_target(
+  hybrid_quantization_performance_test
+  GTEST
+  SRCS hybrid_quantization_performance_test.cpp
+)
 
-add_test(NAME index_test_fusion_graph COMMAND $<TARGET_FILE:fusion_graph_test>)
-add_test(NAME index_test_graph COMMAND $<TARGET_FILE:graph_test>)
-add_test(NAME index_test_hnsw COMMAND $<TARGET_FILE:hnsw_test>)
-add_test(NAME index_test_nndescent COMMAND $<TARGET_FILE:nndescent_test>)
-add_test(NAME index_test_nsg COMMAND $<TARGET_FILE:nsg_test>)
-add_test(NAME index_test_rabitq COMMAND $<TARGET_FILE:rabitq_test>)
+alaya_add_test(NAME index_test_fusion_graph TARGET fusion_graph_test)
+alaya_add_test(NAME index_test_graph TARGET graph_test)
+alaya_add_test(NAME index_test_hnsw TARGET hnsw_test)
+alaya_add_test(NAME index_test_nndescent TARGET nndescent_test)
+alaya_add_test(NAME index_test_nsg TARGET nsg_test)
+alaya_add_test(NAME index_test_rabitq TARGET rabitq_test)
+alaya_add_test(
+  NAME index_test_rabitq_performance
+  TARGET rabitq_performance_test
+  LABELS performance
+)

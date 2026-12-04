@@ -1,16 +1,6 @@
-# Copyright 2025 AlayaDB.AI
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 """
 This module defines the schema for indices and collections, including
@@ -19,8 +9,8 @@ parameter classes and functions for saving and loading schema files.
 
 import json
 import os
-import shutil
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 
@@ -38,6 +28,7 @@ from .common import (
     valid_max_nbrs,
     valid_metric_type,
     valid_quantization_type,
+    valid_thread_count,
 )
 
 __all__ = ["IndexParams", "load_schema", "save_schema"]
@@ -54,6 +45,11 @@ class IndexParams:
     metric: str = None
     capacity: np.uint32 = None
     max_nbrs: int = None
+    build_threads: Optional[int] = None
+    materialized_view_build_threads: Optional[int] = None
+    rocksdb_path: str = ""  # Path for RocksDB storage (for scalar data)
+    has_scalar_data: bool = False  # Whether to enable scalar data storage
+    indexed_fields: list = None  # Fields to create secondary indexes for (for fast filtering)
 
     def index_path(self, folder_uri):
         return os.path.join(folder_uri, f"{self.index_type}_{self.metric}_{self.max_nbrs}.index")
@@ -90,6 +86,9 @@ class IndexParams:
         native_metric_type = valid_metric_type(self.metric)
         native_quantization_type = valid_quantization_type(self.quantization_type)
         capacity = valid_capacity_type(self.capacity)
+        max_nbrs = valid_max_nbrs(self.max_nbrs)
+        build_threads = valid_thread_count(self.build_threads)
+        materialized_view_build_threads = valid_thread_count(self.materialized_view_build_threads)
 
         return _IndexParams(
             index_type_=native_index_type,
@@ -98,9 +97,15 @@ class IndexParams:
             quantization_type_=native_quantization_type,
             metric_=native_metric_type,
             capacity_=capacity,
+            max_nbrs_=max_nbrs,
+            build_threads_=build_threads or 0,
+            materialized_view_build_threads_=materialized_view_build_threads or 0,
+            rocksdb_path_=self.rocksdb_path if self.rocksdb_path else "",
+            has_scalar_data_=self.has_scalar_data,
+            indexed_fields_=self.indexed_fields if self.indexed_fields else [],
         )
 
-    def to_json_dict(self) -> str:
+    def to_json_dict(self) -> dict:
         return {
             "index_type": self.index_type,
             "data_type": np.dtype(self.data_type).name,  # Convert dtype to string
@@ -109,11 +114,16 @@ class IndexParams:
             "metric": self.metric,
             "capacity": self.capacity,
             "max_nbrs": self.max_nbrs,
+            "build_threads": self.build_threads,
+            "materialized_view_build_threads": self.materialized_view_build_threads,
+            "rocksdb_path": self.rocksdb_path,
+            "has_scalar_data": self.has_scalar_data,
+            "indexed_fields": self.indexed_fields if self.indexed_fields else [],
         }
 
     @classmethod
-    def from_str_dict(cls, data: str) -> "IndexParams":
-        """Deserialize from a JSON string."""
+    def from_str_dict(cls, data: dict) -> "IndexParams":
+        """Deserialize from a JSON-compatible dict."""
         return cls(
             index_type=data["index_type"],
             data_type=np.dtype(data["data_type"]).type,  # Convert back to dtype
@@ -122,6 +132,11 @@ class IndexParams:
             metric=data["metric"],
             capacity=data["capacity"],
             max_nbrs=data["max_nbrs"],
+            build_threads=data.get("build_threads") or None,
+            materialized_view_build_threads=data.get("materialized_view_build_threads") or None,
+            rocksdb_path=data.get("rocksdb_path", ""),
+            has_scalar_data=data.get("has_scalar_data", False),  # Default to False for backward compatibility
+            indexed_fields=data.get("indexed_fields", []),  # Default to empty list for backward compatibility
         )
 
     @classmethod
@@ -133,6 +148,10 @@ class IndexParams:
         metric = None
         capacity = None
         max_nbrs = None
+        build_threads = None
+        materialized_view_build_threads = None
+        rocksdb_path = ""
+        indexed_fields = None
 
         if kwargs.get("index_type") is not None:
             ind_type = kwargs.get("index_type")
@@ -154,6 +173,14 @@ class IndexParams:
             capacity = valid_capacity_type(kwargs.get("capacity"))
         if kwargs.get("max_nbrs") is not None:
             max_nbrs = valid_max_nbrs(kwargs.get("max_nbrs"))
+        if kwargs.get("build_threads") is not None:
+            build_threads = valid_thread_count(kwargs.get("build_threads"))
+        if kwargs.get("materialized_view_build_threads") is not None:
+            materialized_view_build_threads = valid_thread_count(kwargs.get("materialized_view_build_threads"))
+        if kwargs.get("rocksdb_path") is not None:
+            rocksdb_path = str(kwargs.get("rocksdb_path"))
+        if kwargs.get("indexed_fields") is not None:
+            indexed_fields = list(kwargs.get("indexed_fields"))
         return cls(
             index_type=index_type,
             data_type=data_type,
@@ -162,20 +189,11 @@ class IndexParams:
             metric=metric,
             capacity=capacity,
             max_nbrs=max_nbrs,
+            build_threads=build_threads,
+            materialized_view_build_threads=materialized_view_build_threads,
+            rocksdb_path=rocksdb_path,
+            indexed_fields=indexed_fields,
         )
-
-
-@classmethod
-class RAGParams:
-    """Parameters for configuring Retrieval-Augmented Generation (RAG) processes."""
-
-    chunker: str = "fix_size"  # [fix_size, semantic, sentence]
-    chunk_size: int = 1024
-    chunk_overlap: int = 0
-    semantic_model: str = "all-MiniLM-L6-v2"
-
-    embedder: str = "bge"  # [bge, m3e, multilingual, jina]
-    embedder_model_path: str = ""
 
 
 def load_schema(url) -> dict:
@@ -186,11 +204,15 @@ def load_schema(url) -> dict:
 
 
 def save_schema(schema_url, schema_map):
-    schema_bak_address = schema_url + ".bak"
-    shutil.copy2(schema_url, schema_bak_address)
-    with open(schema_url, "w", encoding="utf-8") as f:
+    schema_dir = os.path.dirname(schema_url)
+    if schema_dir:
+        os.makedirs(schema_dir, exist_ok=True)
+    tmp_schema_url = schema_url + ".tmp"
+    with open(tmp_schema_url, "w", encoding="utf-8") as f:
         json.dump(schema_map, f, indent=4)
-        os.remove(schema_bak_address)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_schema_url, schema_url)
 
 
 def is_index_url(url):

@@ -1,32 +1,31 @@
-/*
- * Copyright 2025 AlayaDB.AI
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: 2025 AlayaDB.AI
+//
+// SPDX-License-Identifier: AGPL-3.0-only
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include "index/neighbor.hpp"
 #include "space/rabitq_space.hpp"
 #include "space/space_concepts.hpp"
 #include "utils/log.hpp"
+#include "utils/openmp.hpp"
 #include "utils/rabitq_utils/search_utils/buffer.hpp"
 #include "utils/rabitq_utils/search_utils/hashset.hpp"
 #include "utils/random.hpp"
+#include "utils/thread_config.hpp"
 
 namespace alaya {
 template <typename DistanceSpaceType>
@@ -56,10 +55,10 @@ class QGBuilder {
 
     new_neighbors_.resize(num_nodes_);
     pruned_neighbors_.resize(num_nodes_);
+    degrees_.resize(num_nodes_, static_cast<uint32_t>(degree_bound_));
 
-    const size_t sys_threads_num = std::thread::hardware_concurrency();  // NOLINT
-    num_threads_ = std::min(num_threads, sys_threads_num == 0 ? 1 : sys_threads_num);
-    omp_set_num_threads(static_cast<int>(num_threads_));
+    num_threads_ = std::min(num_threads, static_cast<size_t>(configured_thread_limit()));
+    platform::set_openmp_thread_count(num_threads_);
 
     size_t pool_capacity = std::min(ef_build_ * ef_build_, num_nodes_ / 10);
     visited_list_.clear();
@@ -81,6 +80,13 @@ class QGBuilder {
     iter(true);
   }
 
+  void set_ef_build(size_t ef_build) {
+    if (ef_build == 0) {
+      throw std::invalid_argument("ef_build must be > 0");
+    }
+    ef_build_ = ef_build;
+  }
+
  private:
   static constexpr size_t kMaxBsIter = 5;  ///< max iter for binary search of pruning bar
   static constexpr size_t kMaxCandidatePoolSize = 750;  ///< max num of candidates for indexing
@@ -96,6 +102,7 @@ class QGBuilder {
   std::vector<CandidateList> new_neighbors_;       ///< new neighbors for current iteration
   std::vector<CandidateList> pruned_neighbors_;    ///< recorded pruned neighbors
   std::vector<HashBasedBooleanSet> visited_list_;  // list of visited hash set
+  std::vector<uint32_t> degrees_;                  ///< current degree of each vertex during build
 
   // std::unique_ptr<Graph<DataType, IDType>> final_graph_;
   std::shared_ptr<DistanceSpaceType> space_;
@@ -117,23 +124,23 @@ class QGBuilder {
       angle_based_supplement();
     }
 
-// update result with space and graph in the end of every iteration
-#pragma omp parallel for schedule(dynamic)
+    // update result with space and graph in the end of every iteration
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t i = 0; i < static_cast<int64_t>(num_nodes_); ++i) {
       if (sup && new_neighbors_[i].size() < degree_bound_) {
         LOG_ERROR("After supplement, node_{} only has {} neighbors.", i, new_neighbors_[i].size());
       }
       space_->update_nei(i, new_neighbors_[i]);
+      degrees_[i] = static_cast<uint32_t>(new_neighbors_[i].size());
     }
   }
 
   void search_new_neighbors(bool sup) {
     LOG_INFO("Searching for new neighbor candidates...");
-#if defined(__AVX512F__)
-  #pragma omp parallel for schedule(dynamic)
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t i = 0; i < static_cast<int64_t>(num_nodes_); ++i) {
-      IDType cur_id = static_cast<IDType>(i);
-      auto tid = omp_get_thread_num();
+      auto cur_id = static_cast<IDType>(i);
+      auto tid = platform::openmp_thread_num();
       CandidateList candidates;
       HashBasedBooleanSet &vis = visited_list_[tid];
       candidates.reserve(2 * kMaxCandidatePoolSize);
@@ -157,24 +164,23 @@ class QGBuilder {
       // prune and update qg
       heuristic_prune(cur_id, candidates, new_neighbors_[cur_id], sup);
     }
-#endif
   }
 
   void add_reverse_edges(bool sup) {
     LOG_INFO("Adding reverse edges...");
-#if defined(__AVX512F__)
     std::vector<std::mutex> locks(num_nodes_);
     std::vector<CandidateList> reverse_buffer(num_nodes_);
-  #pragma omp parallel for schedule(dynamic)
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t data_id = 0; data_id < static_cast<int64_t>(num_nodes_);
          ++data_id) {  // for every vertex
-      for (const auto &nei : new_neighbors_[data_id]) {
+      auto current_id = static_cast<IDType>(data_id);
+      for (const auto &nei : new_neighbors_[static_cast<size_t>(data_id)]) {
         auto dst = nei.id_;
         bool dup = false;
-        CandidateList &dst_neighbors = new_neighbors_[dst];
-        std::lock_guard lock(locks[dst]);
+        CandidateList &dst_neighbors = new_neighbors_[static_cast<size_t>(dst)];
+        std::lock_guard lock(locks[static_cast<size_t>(dst)]);
         for (auto &dst_nei : dst_neighbors) {
-          if (dst_nei.id_ == data_id) {
+          if (dst_nei.id_ == current_id) {
             dup = true;
             break;
           }
@@ -192,7 +198,7 @@ class QGBuilder {
         }
       }
     }
-  #pragma omp parallel for schedule(dynamic)
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t data_id = 0; data_id < static_cast<int64_t>(num_nodes_);
          ++data_id) {  // prune for every vertex
       CandidateList &tmp_pool = reverse_buffer[data_id];
@@ -204,7 +210,6 @@ class QGBuilder {
       std::sort(tmp_pool.begin(), tmp_pool.end());
       heuristic_prune(data_id, tmp_pool, new_neighbors_[data_id], sup);
     }
-#endif
   }
 
   /**
@@ -215,8 +220,7 @@ class QGBuilder {
    */
   void angle_based_supplement() {
     LOG_INFO("Supplementing edges...");
-#if defined(__AVX512F__)
-  #pragma omp parallel for schedule(dynamic)
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t i = 0; i < static_cast<int64_t>(num_nodes_); ++i) {
       CandidateList &cur_neighbors = new_neighbors_[i];
       size_t cur_degree = cur_neighbors.size();
@@ -267,11 +271,9 @@ class QGBuilder {
 
       cur_neighbors = new_result;
     }
-#endif
     LOG_INFO("Supplementing finished...");
   }
 
-#if defined(__AVX512F__)
   /**
    * @brief Use est_dist to find candidate neighbors for cur_id, exclude the vertex itself
    *
@@ -298,7 +300,8 @@ class QGBuilder {
 
       // scan cur_candi's neighbors
       auto *nei_ptr = space_->get_edges(cur_candi);
-      for (size_t i = 0; i < degree_bound_; ++i) {
+      auto cur_degree = degrees_[cur_candi];
+      for (size_t i = 0; i < cur_degree; ++i) {
         auto cur_nei = nei_ptr[i];
         auto dist = q_computer(i);
         if (tmp_pool.is_full(dist) || vis.get(cur_nei)) {
@@ -406,6 +409,8 @@ class QGBuilder {
 
       // duplicate check
       if (nei_set.find(cur.id_) != nei_set.end()) {
+        // occlude = true;
+        // break;
         ++start;
         continue;
       }
@@ -440,14 +445,13 @@ class QGBuilder {
       ++start;
     }
   }
-#endif
 
   void cal_ep() {
     // compute centroid
     std::vector<std::vector<DataType>> all_results(num_threads_, std::vector<DataType>(dim_, 0));
-#pragma omp parallel for schedule(dynamic)
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t i = 0; i < static_cast<int64_t>(num_nodes_); ++i) {
-      auto tid = omp_get_thread_num();
+      auto tid = platform::openmp_thread_num();
       std::vector<DataType> &cur_results = all_results[tid];
       auto cur_data = space_->get_data_by_id(i);
       for (size_t k = 0; k < dim_; ++k) {
@@ -469,9 +473,9 @@ class QGBuilder {
     std::vector<Neighbor<IDType, DistanceType>>
         best_entries(num_threads_,
                      Neighbor<IDType, DistanceType>{0, std::numeric_limits<DistanceType>::max()});
-#pragma omp parallel for schedule(dynamic)
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t i = 0; i < static_cast<int64_t>(num_nodes_); ++i) {
-      auto tid = omp_get_thread_num();
+      auto tid = platform::openmp_thread_num();
       Neighbor<IDType, DistanceType> &cur_entry = best_entries[tid];
       auto cur_data = space_->get_data_by_id(i);
       DistanceType distance = space_->get_dist_func()(cur_data, centroid.data(), dim_);
@@ -496,7 +500,7 @@ class QGBuilder {
   }
 
   void random_init() {
-#pragma omp parallel for schedule(dynamic)
+    ALAYA_OMP_PARALLEL_FOR_DYNAMIC
     for (int64_t i = 0; i < static_cast<int64_t>(num_nodes_); ++i) {
       // generate random neighbors
       std::unordered_set<IDType> neighbor_set;
@@ -515,6 +519,7 @@ class QGBuilder {
       }
 
       // record in space
+      degrees_[i] = static_cast<uint32_t>(new_neighbors_[i].size());
       space_->update_nei(i, new_neighbors_[i]);
     }
   }

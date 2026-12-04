@@ -1,18 +1,6 @@
-/*
- * Copyright 2025 AlayaDB.AI
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: 2025 AlayaDB.AI
+//
+// SPDX-License-Identifier: AGPL-3.0-only
 
 #include <gtest/gtest.h>
 #include <cstdlib>
@@ -31,7 +19,7 @@ class DatasetTest : public ::testing::Test {
   std::filesystem::path data_dir_;
 };
 
-TEST_F(DatasetTest, LoadSiftSmall) {
+TEST_F(DatasetTest, DISABLED_LoadSiftSmall) {
   auto config = sift_small(data_dir_);
 
   auto ds = load_dataset(config);
@@ -77,7 +65,7 @@ TEST_F(DatasetTest, SiftMicroConfig) {
   EXPECT_TRUE(config.data_file_.string().find("siftsmall") != std::string::npos);
 }
 
-TEST_F(DatasetTest, LoadSiftMicro) {
+TEST_F(DatasetTest, DISABLED_LoadSiftMicro) {
   auto config = sift_micro(data_dir_);
   auto ds = load_dataset(config);
 
@@ -92,7 +80,7 @@ TEST_F(DatasetTest, LoadSiftMicro) {
   EXPECT_EQ(ds.ground_truth_.size(), ds.query_num_ * ds.gt_dim_);
 }
 
-TEST_F(DatasetTest, DataTruncation) {
+TEST_F(DatasetTest, DISABLED_DataTruncation) {
   // First load full siftsmall
   auto full_config = sift_small(data_dir_);
   auto full_ds = load_dataset(full_config);

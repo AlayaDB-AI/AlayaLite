@@ -24,11 +24,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <type_traits>
 
+#include "utils/log.hpp"
 #include "utils/rabitq_utils/defines.hpp"
 
 namespace alaya::fastscan {
 constexpr static size_t kBatchSize = 32;  // number of vectors in each batch
+
+inline auto log_scalar_fastscan_fallback() -> void {
+  LOG_INFO_ONCE("rabitq fallback: AVX-512 fastscan is unavailable, using portable fallback path");
+}
 
 // clang-format off
 constexpr static std::array<int, 16> kPos = {
@@ -41,6 +48,38 @@ constexpr static std::array<int, 16> kPos = {
 // detailed information
 constexpr static std::array<int, 16> kPerm0 =
     {0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15};
+
+namespace detail {
+
+inline void accumulate_scalar(const uint8_t *ALAYA_RESTRICT codes,
+                              const uint8_t *ALAYA_RESTRICT lp_table,
+                              uint16_t *ALAYA_RESTRICT result,
+                              size_t dim) {
+  const size_t code_length = dim << 2;
+  std::memset(result, 0, kBatchSize * sizeof(uint16_t));
+
+  for (size_t offset = 0; offset < code_length; offset += 32) {
+    for (size_t lane = 0; lane < 16; ++lane) {
+      const uint8_t code = codes[offset + lane];
+      const uint8_t low_code = code & 0x0F;
+      const uint8_t high_code = code >> 4;
+
+      result[kPerm0[lane]] += static_cast<uint16_t>(lp_table[offset + low_code]);
+      result[kPerm0[lane] + 16] += static_cast<uint16_t>(lp_table[offset + high_code]);
+    }
+
+    for (size_t lane = 0; lane < 16; ++lane) {
+      const uint8_t code = codes[offset + 16 + lane];
+      const uint8_t low_code = code & 0x0F;
+      const uint8_t high_code = code >> 4;
+
+      result[kPerm0[lane]] += static_cast<uint16_t>(lp_table[offset + 16 + low_code]);
+      result[kPerm0[lane] + 16] += static_cast<uint16_t>(lp_table[offset + 16 + high_code]);
+    }
+  }
+}
+
+}  // namespace detail
 
 template <typename T, class TA>
 static inline void get_column(const T *src,
@@ -115,8 +154,14 @@ inline void accumulate(const uint8_t *ALAYA_RESTRICT codes,
                        const uint8_t *ALAYA_RESTRICT lp_table,
                        uint16_t *ALAYA_RESTRICT result,
                        size_t dim) {
-  size_t code_length = dim << 2;
+  if ((dim & 0x0FU) != 0U) {
+    log_scalar_fastscan_fallback();
+    detail::accumulate_scalar(codes, lp_table, result, dim);
+    return;
+  }
+
 #if defined(__AVX512F__)
+  size_t code_length = dim << 2;
   __m512i c;
   __m512i lo;
   __m512i hi;
@@ -173,6 +218,7 @@ inline void accumulate(const uint8_t *ALAYA_RESTRICT codes,
   _mm512_storeu_si512(result, ret);
 
 #elif defined(__AVX2__)
+  size_t code_length = dim << 2;
   __m256i c, lo, hi, lut, res_lo, res_hi;
 
   __m256i low_mask = _mm256_set1_epi8(0xf);
@@ -221,40 +267,137 @@ inline void accumulate(const uint8_t *ALAYA_RESTRICT codes,
 #else
   // Scalar fallback for non-x86 architectures (ARM, etc.)
   // This implementation is slower but functionally equivalent to the SIMD versions
-  std::memset(result, 0, 32 * sizeof(uint16_t));
-
-  for (size_t i = 0; i < code_length; i += 32) {
-    // First 16 bytes: upper 4-bit codes (col_0 from pack_codes)
-    for (size_t j = 0; j < 16; ++j) {
-      uint8_t c = codes[i + j];
-      uint8_t lo_code = c & 0x0f;
-      uint8_t hi_code = c >> 4;
-
-      // LUT lookup for upper 4 bits - first 16 bytes of LUT block
-      int8_t val_lo = static_cast<int8_t>(lp_table[i + lo_code]);
-      int8_t val_hi = static_cast<int8_t>(lp_table[i + hi_code]);
-
-      result[kPerm0[j]] += val_lo;       // Vector at kPerm0[j]
-      result[kPerm0[j] + 16] += val_hi;  // Vector at kPerm0[j] + 16
-    }
-
-    // Second 16 bytes: lower 4-bit codes (col_1 from pack_codes)
-    for (size_t j = 0; j < 16; ++j) {
-      uint8_t c = codes[i + 16 + j];
-      uint8_t lo_code = c & 0x0f;
-      uint8_t hi_code = c >> 4;
-
-      // LUT lookup for lower 4 bits - second 16 bytes of LUT block
-      int8_t val_lo = static_cast<int8_t>(lp_table[i + 16 + lo_code]);
-      int8_t val_hi = static_cast<int8_t>(lp_table[i + 16 + hi_code]);
-
-      result[kPerm0[j]] += val_lo;
-      result[kPerm0[j] + 16] += val_hi;
-    }
-  }
+  log_scalar_fastscan_fallback();
+  detail::accumulate_scalar(codes, lp_table, result, dim);
 #endif
 }
 // NOLINTEND
+
+template <typename T>
+inline void estimate_distances(const uint16_t *ALAYA_RESTRICT nth_segments,
+                               const T *ALAYA_RESTRICT f_add,
+                               const T *ALAYA_RESTRICT f_rescale,
+                               T g_add,
+                               T lut_delta,
+                               T lut_bias,
+                               T *ALAYA_RESTRICT result) {
+  static_assert(std::is_same_v<T, float>, "fastscan::estimate_distances only supports float.");
+#if defined(__AVX512F__)
+  const __m512 v_delta = _mm512_set1_ps(lut_delta);
+  const __m512 v_bias = _mm512_set1_ps(lut_bias);
+  const __m512 v_gadd = _mm512_set1_ps(g_add);
+
+  for (size_t off = 0; off < kBatchSize; off += 16) {
+    const __m256i nth_u16 =
+        _mm256_load_si256(reinterpret_cast<const __m256i *>(nth_segments + off));
+    const __m512 nth_f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(nth_u16));
+
+    const __m512 f_add_v = _mm512_loadu_ps(f_add + off);
+    const __m512 f_rescale_v = _mm512_loadu_ps(f_rescale + off);
+
+    const __m512 inner = _mm512_fmadd_ps(v_delta, nth_f, v_bias);
+    const __m512 est = _mm512_fmadd_ps(f_rescale_v, inner, _mm512_add_ps(f_add_v, v_gadd));
+
+    _mm512_storeu_ps(result + off, est);
+  }
+#else
+  log_scalar_fastscan_fallback();
+  for (size_t off = 0; off < kBatchSize; ++off) {
+    const auto inner = static_cast<T>(nth_segments[off]) * lut_delta + lut_bias;
+    result[off] = f_rescale[off] * inner + f_add[off] + g_add;
+  }
+#endif
+}
+
+template <typename T>
+inline void accumulate_and_estimate_distances(const uint8_t *ALAYA_RESTRICT codes,
+                                              const uint8_t *ALAYA_RESTRICT lp_table,
+                                              const T *ALAYA_RESTRICT f_add,
+                                              const T *ALAYA_RESTRICT f_rescale,
+                                              T g_add,
+                                              T lut_delta,
+                                              T lut_bias,
+                                              T *ALAYA_RESTRICT result,
+                                              size_t dim) {
+  static_assert(std::is_same_v<T, float>,
+                "fastscan::accumulate_and_estimate_distances only supports float.");
+  if ((dim & 0x0FU) != 0U) {
+    log_scalar_fastscan_fallback();
+    alignas(64) std::array<uint16_t, kBatchSize> nth_segments{};
+    detail::accumulate_scalar(codes, lp_table, nth_segments.data(), dim);
+    estimate_distances(nth_segments.data(), f_add, f_rescale, g_add, lut_delta, lut_bias, result);
+    return;
+  }
+
+#if defined(__AVX512F__)
+  size_t code_length = dim << 2;
+  __m512i c;
+  __m512i lo;
+  __m512i hi;
+  __m512i lut;
+  __m512i res_lo;
+  __m512i res_hi;
+
+  const __m512i lo_mask = _mm512_set1_epi8(0x0f);
+  __m512i accu0 = _mm512_setzero_si512();
+  __m512i accu1 = _mm512_setzero_si512();
+  __m512i accu2 = _mm512_setzero_si512();
+  __m512i accu3 = _mm512_setzero_si512();
+
+  for (size_t i = 0; i < code_length; i += 64) {
+    c = _mm512_loadu_si512(&codes[i]);
+    lut = _mm512_loadu_si512(&lp_table[i]);
+    lo = _mm512_and_si512(c, lo_mask);
+    hi = _mm512_and_si512(_mm512_srli_epi16(c, 4), lo_mask);
+
+    res_lo = _mm512_shuffle_epi8(lut, lo);
+    res_hi = _mm512_shuffle_epi8(lut, hi);
+
+    accu0 = _mm512_add_epi16(accu0, res_lo);
+    accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16(res_lo, 8));
+    accu2 = _mm512_add_epi16(accu2, res_hi);
+    accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16(res_hi, 8));
+  }
+
+  accu0 = _mm512_sub_epi16(accu0, _mm512_slli_epi16(accu1, 8));
+  accu2 = _mm512_sub_epi16(accu2, _mm512_slli_epi16(accu3, 8));
+
+  const __m512i ret1 = _mm512_add_epi16(_mm512_mask_blend_epi64(0b11110000, accu0, accu1),
+                                        _mm512_shuffle_i64x2(accu0, accu1, 0b01001110));
+  const __m512i ret2 = _mm512_add_epi16(_mm512_mask_blend_epi64(0b11110000, accu2, accu3),
+                                        _mm512_shuffle_i64x2(accu2, accu3, 0b01001110));
+  __m512i ret = _mm512_setzero_si512();
+
+  ret = _mm512_add_epi16(ret, _mm512_shuffle_i64x2(ret1, ret2, 0b10001000));
+  ret = _mm512_add_epi16(ret, _mm512_shuffle_i64x2(ret1, ret2, 0b11011101));
+
+  const __m512 v_delta = _mm512_set1_ps(lut_delta);
+  const __m512 v_bias = _mm512_set1_ps(lut_bias);
+  const __m512 v_gadd = _mm512_set1_ps(g_add);
+
+  const __m256i nth_u16_lo = _mm512_castsi512_si256(ret);
+  const __m256i nth_u16_hi = _mm512_extracti64x4_epi64(ret, 1);
+
+  const __m512 nth_f_lo = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(nth_u16_lo));
+  const __m512 f_add_lo = _mm512_loadu_ps(f_add);
+  const __m512 f_rescale_lo = _mm512_loadu_ps(f_rescale);
+  const __m512 inner_lo = _mm512_fmadd_ps(v_delta, nth_f_lo, v_bias);
+  const __m512 est_lo = _mm512_fmadd_ps(f_rescale_lo, inner_lo, _mm512_add_ps(f_add_lo, v_gadd));
+  _mm512_storeu_ps(result, est_lo);
+
+  const __m512 nth_f_hi = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(nth_u16_hi));
+  const __m512 f_add_hi = _mm512_loadu_ps(f_add + 16);
+  const __m512 f_rescale_hi = _mm512_loadu_ps(f_rescale + 16);
+  const __m512 inner_hi = _mm512_fmadd_ps(v_delta, nth_f_hi, v_bias);
+  const __m512 est_hi = _mm512_fmadd_ps(f_rescale_hi, inner_hi, _mm512_add_ps(f_add_hi, v_gadd));
+  _mm512_storeu_ps(result + 16, est_hi);
+#else
+  log_scalar_fastscan_fallback();
+  alignas(64) std::array<uint16_t, kBatchSize> nth_segments{};
+  accumulate(codes, lp_table, nth_segments.data(), dim);
+  estimate_distances(nth_segments.data(), f_add, f_rescale, g_add, lut_delta, lut_bias, result);
+#endif
+}
 
 // pack lookup table for fastscan, for each 4 dim, we have 16 (2^4) different results
 // ! dim % 4 == 0

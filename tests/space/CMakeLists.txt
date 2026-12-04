@@ -1,22 +1,65 @@
-add_executable(quant_test ${CMAKE_CURRENT_SOURCE_DIR}/quant/sq4_test.cpp)
-add_executable(raw_space_test ${CMAKE_CURRENT_SOURCE_DIR}/raw_space_test.cpp)
-add_executable(sq4_space_test ${CMAKE_CURRENT_SOURCE_DIR}/sq4_space_test.cpp)
-add_executable(sq8_space_test ${CMAKE_CURRENT_SOURCE_DIR}/sq8_space_test.cpp)
-add_executable(rabitq_space_test ${CMAKE_CURRENT_SOURCE_DIR}/rabitq_space_test.cpp)
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
+#
+# SPDX-License-Identifier: AGPL-3.0-only
 
-target_link_libraries(quant_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(raw_space_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(sq4_space_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(sq8_space_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(rabitq_space_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-add_coverage_to_target(quant_test)
-add_coverage_to_target(raw_space_test)
-add_coverage_to_target(sq4_space_test)
-add_coverage_to_target(sq8_space_test)
-add_coverage_to_target(rabitq_space_test)
+alaya_cc_target(
+  quant_test
+  GTEST
+  SRCS quant/sq4_test.cpp
+)
+alaya_cc_target(
+  quant_sq8_test
+  GTEST
+  SRCS quant/sq8_test.cpp
+)
+alaya_cc_target(
+  raw_space_test
+  GTEST
+  SRCS raw_space_test.cpp
+)
+alaya_cc_target(
+  sq4_space_test
+  GTEST
+  SRCS sq4_space_test.cpp
+)
+alaya_cc_target(
+  sq8_space_test
+  GTEST
+  SRCS sq8_space_test.cpp
+)
+alaya_cc_target(
+  rabitq_space_test
+  GTEST
+  SRCS rabitq_space_test.cpp
+)
 
-add_test(NAME space_test_quant COMMAND $<TARGET_FILE:quant_test>)
-add_test(NAME space_test_raw_space COMMAND $<TARGET_FILE:raw_space_test>)
-add_test(NAME space_test_sq4_space COMMAND $<TARGET_FILE:sq4_space_test>)
-add_test(NAME space_test_sq8_space COMMAND $<TARGET_FILE:sq8_space_test>)
-add_test(NAME space_test_rabitq_space COMMAND $<TARGET_FILE:rabitq_space_test>)
+alaya_add_test(
+  NAME space_test_quant
+  TARGET quant_test
+  LABELS space
+)
+alaya_add_test(
+  NAME space_test_quant_sq8
+  TARGET quant_sq8_test
+  LABELS space
+)
+alaya_add_test(
+  NAME space_test_raw_space
+  TARGET raw_space_test
+  LABELS space
+)
+alaya_add_test(
+  NAME space_test_sq4_space
+  TARGET sq4_space_test
+  LABELS space
+)
+alaya_add_test(
+  NAME space_test_sq8_space
+  TARGET sq8_space_test
+  LABELS space
+)
+alaya_add_test(
+  NAME space_test_rabitq_space
+  TARGET rabitq_space_test
+  LABELS space
+)

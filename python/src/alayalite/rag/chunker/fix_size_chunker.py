@@ -1,29 +1,12 @@
-# Copyright 2025 AlayaDB.AI
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 """
 This module provides the FixSizeChunker class for splitting text into fixed-size chunks.
 """
 
-import os
-import sys
-
-from langchain_text_splitters import CharacterTextSplitter
-from rag.chunker.base import BaseChunker
-
-parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-sys.path.append(parent_dir)
+from .base import BaseChunker
 
 
 class FixSizeChunker(BaseChunker):
@@ -47,6 +30,13 @@ class FixSizeChunker(BaseChunker):
         Returns:
             list: A list of text chunks.
         """
+        try:
+            from langchain_text_splitters import CharacterTextSplitter  # pylint: disable=import-outside-toplevel
+        except ImportError as exc:
+            raise ImportError(
+                "FixSizeChunker requires the optional RAG dependencies; install with: pip install 'alayalite[rag]'"
+            ) from exc
+
         text_splitter = CharacterTextSplitter(
             separator="\n",
             chunk_size=self.chunk_size,

@@ -1,38 +1,115 @@
-add_executable(query_utils_test ${CMAKE_CURRENT_SOURCE_DIR}/query_utils_test.cpp)
-add_executable(log_test ${CMAKE_CURRENT_SOURCE_DIR}/log_test.cpp)
-add_executable(evaluate_test ${CMAKE_CURRENT_SOURCE_DIR}/evaluate_test.cpp)
-add_executable(metric_type_test ${CMAKE_CURRENT_SOURCE_DIR}/metric_type_test.cpp)
-add_executable(data_utils_test ${CMAKE_CURRENT_SOURCE_DIR}/data_utils_test.cpp)
-add_executable(dataset_utils_test ${CMAKE_CURRENT_SOURCE_DIR}/dataset_utils_test.cpp)
-add_executable(rotator_utils_test ${CMAKE_CURRENT_SOURCE_DIR}/rabitq_utils/rotator_test.cpp)
-add_executable(lut_utils_test ${CMAKE_CURRENT_SOURCE_DIR}/rabitq_utils/lut_test.cpp)
-add_executable(math_test ${CMAKE_CURRENT_SOURCE_DIR}/math_test.cpp)
+# SPDX-FileCopyrightText: 2025 AlayaDB.AI
+#
+# SPDX-License-Identifier: AGPL-3.0-only
 
-target_link_libraries(query_utils_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(log_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(evaluate_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(metric_type_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(data_utils_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(dataset_utils_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(rotator_utils_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(lut_utils_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-target_link_libraries(math_test PRIVATE ${THIRD_PARTY_LIBS} ${GTEST_LIBS})
-add_coverage_to_target(query_utils_test)
-add_coverage_to_target(log_test)
-add_coverage_to_target(evaluate_test)
-add_coverage_to_target(metric_type_test)
-add_coverage_to_target(data_utils_test)
-add_coverage_to_target(dataset_utils_test)
-add_coverage_to_target(rotator_utils_test)
-add_coverage_to_target(lut_utils_test)
-add_coverage_to_target(math_test)
+alaya_cc_target(
+  query_utils_test
+  GTEST
+  SRCS query_utils_test.cpp
+)
+alaya_cc_target(
+  log_test
+  GTEST
+  SRCS log_test.cpp
+)
+alaya_cc_target(
+  evaluate_test
+  GTEST
+  SRCS evaluate_test.cpp
+)
+alaya_cc_target(
+  metric_type_test
+  GTEST
+  SRCS metric_type_test.cpp
+)
+alaya_cc_target(
+  data_utils_test
+  GTEST
+  SRCS data_utils_test.cpp
+)
+alaya_cc_target(
+  dataset_utils_test
+  GTEST
+  SRCS dataset_utils_test.cpp
+)
+alaya_cc_target(
+  index_encoding_test
+  GTEST
+  SRCS index_encoding_test.cpp
+)
+alaya_cc_target(
+  metadata_filter_test
+  GTEST
+  SRCS metadata_filter_test.cpp
+)
+alaya_cc_target(
+  rotator_utils_test
+  GTEST
+  SRCS rabitq_utils/rotator_test.cpp
+)
+alaya_cc_target(
+  lut_utils_test
+  GTEST
+  SRCS rabitq_utils/lut_test.cpp
+)
+alaya_cc_target(
+  math_test
+  GTEST
+  SRCS math_test.cpp
+)
 
-add_test(NAME utils_test_query_utils COMMAND $<TARGET_FILE:query_utils_test>)
-add_test(NAME utils_test_log COMMAND $<TARGET_FILE:log_test>)
-add_test(NAME utils_test_evaluate COMMAND $<TARGET_FILE:evaluate_test>)
-add_test(NAME utils_test_metric_type COMMAND $<TARGET_FILE:metric_type_test>)
-add_test(NAME utils_test_data_utils COMMAND $<TARGET_FILE:data_utils_test>)
-add_test(NAME utils_test_dataset_utils COMMAND $<TARGET_FILE:dataset_utils_test>)
-add_test(NAME utils_test_rotator_utils COMMAND $<TARGET_FILE:rotator_utils_test>)
-add_test(NAME utils_test_lut_utils COMMAND $<TARGET_FILE:lut_utils_test>)
-add_test(NAME utils_test_math COMMAND $<TARGET_FILE:math_test>)
+alaya_add_test(
+  NAME utils_test_query_utils
+  TARGET query_utils_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_log
+  TARGET log_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_evaluate
+  TARGET evaluate_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_metric_type
+  TARGET metric_type_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_data_utils
+  TARGET data_utils_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_dataset_utils
+  TARGET dataset_utils_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_index_encoding
+  TARGET index_encoding_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_metadata_filter
+  TARGET metadata_filter_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_rotator_utils
+  TARGET rotator_utils_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_lut_utils
+  TARGET lut_utils_test
+  LABELS utils
+)
+alaya_add_test(
+  NAME utils_test_math
+  TARGET math_test
+  LABELS utils
+)

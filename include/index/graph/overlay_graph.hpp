@@ -1,22 +1,9 @@
-/*
- * Copyright 2025 AlayaDB.AI
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: 2025 AlayaDB.AI
+//
+// SPDX-License-Identifier: AGPL-3.0-only
 
 #pragma once
 
-#include <sys/types.h>
 #include <cstdint>
 #include <fstream>
 #include <utility>
@@ -119,8 +106,10 @@ class OverlayGraph {
    * @param cand_pool  The candidate pool for search.
    * @param dist_func The computer function of distance computation.
    */
-  template <typename CandPoolType, typename DistFuncType>
-  void initialize(CandPoolType &cand_pool, const DistFuncType &dist_func) const {
+  template <typename CandPoolType, typename VisitedSetType, typename DistFuncType>
+  void initialize(CandPoolType &cand_pool,
+                  VisitedSetType &visited,
+                  const DistFuncType &dist_func) const {
     uint32_t u = ep_;
     auto cur_dist = dist_func(u);
     for (int level = levels_[u]; level > 0; --level) {
@@ -139,8 +128,10 @@ class OverlayGraph {
         }
       }
     }
-    cand_pool.insert(u, cur_dist);
-    cand_pool.vis_.set(u);
+    if (!visited.get(u)) {
+      cand_pool.insert(u, cur_dist);
+      visited.set(u);
+    }
   }
 
   /**

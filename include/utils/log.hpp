@@ -1,24 +1,13 @@
-/*
- * Copyright 2025 AlayaDB.AI
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: 2025 AlayaDB.AI
+//
+// SPDX-License-Identifier: AGPL-3.0-only
 
 #pragma once
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <cstdarg>
 #include <cstring>
+#include <mutex>
 
 /**
  * @brief Extract relative path from full path.
@@ -37,7 +26,15 @@ inline auto extract_relative_path(const char *full_path) -> const char * {
   if (pos != nullptr) {
     return pos + 1;
   }
+  pos = std::strstr(full_path, "\\include\\");
+  if (pos != nullptr) {
+    return pos + 1;
+  }
   pos = std::strstr(full_path, "/src/");
+  if (pos != nullptr) {
+    return pos + 1;
+  }
+  pos = std::strstr(full_path, "\\src\\");
   if (pos != nullptr) {
     return pos + 1;
   }
@@ -45,9 +42,18 @@ inline auto extract_relative_path(const char *full_path) -> const char * {
   if (pos != nullptr) {
     return pos + 1;
   }
+  pos = std::strstr(full_path, "\\tests\\");
+  if (pos != nullptr) {
+    return pos + 1;
+  }
   // Fallback: return just the filename
   const char *last_slash = std::strrchr(full_path, '/');
-  return last_slash != nullptr ? last_slash + 1 : full_path;
+  const char *last_backslash = std::strrchr(full_path, '\\');
+  const char *last_sep = last_slash;
+  if (last_backslash != nullptr && (last_sep == nullptr || last_backslash > last_sep)) {
+    last_sep = last_backslash;
+  }
+  return last_sep != nullptr ? last_sep + 1 : full_path;
 }
 
 #define RELATIVE_FILE extract_relative_path(__FILE__)
@@ -74,6 +80,13 @@ inline auto extract_relative_path(const char *full_path) -> const char * {
                  __LINE__,                                                     \
                  ##__VA_ARGS__);                                               \
   }
+#define LOG_INFO_ONCE(msg, ...)                 \
+  do {                                          \
+    static std::once_flag alaya_log_once_flag;  \
+    std::call_once(alaya_log_once_flag, [&]() { \
+      LOG_INFO(msg, ##__VA_ARGS__);             \
+    });                                         \
+  } while (0)
 #define LOG_WARN(msg, ...)                                                     \
   {                                                                            \
     spdlog::warn(::fmt::runtime(CONCATENATE_STRINGS("[Alaya] [{}:{}] ", msg)), \
