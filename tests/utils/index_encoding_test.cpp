@@ -65,8 +65,22 @@ TEST(IndexEncodingTest, FieldKeyHelpersProduceExpectedFormats) {
 
 TEST(IndexEncodingTest, ExtractIdReturnsZeroWhenKeyHasNoDelimiter) {
   EXPECT_EQ(extract_id_from_key<uint32_t>("nosuffix"), 0U);
+}
+
+TEST(IndexEncodingTest, ExtractIdThrowsWhenKeyHasInvalidNumericSuffix) {
+  EXPECT_THROW(extract_id_from_key<uint32_t>("key_"), std::invalid_argument);
   EXPECT_THROW(extract_id_from_key<uint32_t>("invalid_key_without_numeric_suffix"),
                std::invalid_argument);
+}
+
+TEST(IndexEncodingTest, ExtractIdThrowsWhenNumericSuffixOverflowsIdType) {
+  // The largest representable id must still parse exactly.
+  EXPECT_EQ(extract_id_from_key<uint32_t>("f_score_4294967295"), 4294967295U);
+  EXPECT_EQ(extract_id_from_key<uint64_t>("f_score_18446744073709551615"),
+            18446744073709551615ULL);
+  // One past the type maximum must throw out_of_range rather than wrap silently.
+  EXPECT_THROW(extract_id_from_key<uint32_t>("f_score_4294967296"), std::out_of_range);
+  EXPECT_THROW(extract_id_from_key<uint64_t>("f_score_18446744073709551616"), std::out_of_range);
 }
 
 }  // namespace alaya::index_encoding
