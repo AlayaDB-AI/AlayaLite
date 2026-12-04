@@ -714,6 +714,20 @@ TEST(BlockedBitsetIdMaskTest, RejectsNullSnapshot) {
   EXPECT_THROW(BlockedBitsetIdMask<uint32_t>(nullptr), std::invalid_argument);
 }
 
+TEST(BlockedBitsetIdMaskTest, ExposesBlockedSnapshotForDirectReuse) {
+  auto blocked = std::make_shared<DynamicBitset>(5);
+  blocked->set(3);
+  BlockedBitsetIdMask<uint32_t> mask(blocked);
+
+  // The mask hands back the planner's own blocked bitset so the backend can reuse it directly
+  // instead of rebuilding one through accepts().
+  EXPECT_EQ(mask.blocked_snapshot(), blocked.get());
+  const IdMask<uint32_t> &base = mask;
+  ASSERT_NE(base.blocked_snapshot(), nullptr);
+  EXPECT_TRUE(base.blocked_snapshot()->get(3));
+  EXPECT_FALSE(base.blocked_snapshot()->get(0));
+}
+
 TEST(LegacyGraphSearchBackendTest, DirectSearchMatchesGraphJobAndReturnsDistances) {
   auto space = make_one_dim_raw_space({10.0F, 20.0F, 30.0F, 0.0F, 1.0F});
   auto graph = make_graph_from_edges({{3, 1}, {2}, {}, {4}, {}});
@@ -736,6 +750,36 @@ TEST(LegacyGraphSearchBackendTest, DirectSearchMatchesGraphJobAndReturnsDistance
   EXPECT_FLOAT_EQ(result.candidates_[1].distance_, expected_distances[1]);
   EXPECT_TRUE(result.exhausted_);
   EXPECT_EQ(backend.universe_size(), space->get_data_num());
+}
+
+TEST(LegacyGraphSearchBackendTest, BlockedSnapshotMaskMatchesRebuiltMask) {
+  auto space = make_one_dim_raw_space({10.0F, 20.0F, 30.0F, 0.0F, 1.0F});
+  auto graph = make_graph_from_edges({{3, 1}, {2}, {}, {4}, {}});
+  auto job = std::make_shared<GraphSearchJob<RawSpaceType>>(space, graph);
+  LegacyGraphSearchBackend<RawSpaceType> backend(job);
+  std::vector<float> query = {0.1F};
+
+  // Mask that exposes a ready-made blocked snapshot: exercises the direct-reuse path.
+  auto blocked = std::make_shared<DynamicBitset>(space->get_data_num());
+  blocked->set(3);
+  BlockedBitsetIdMask<uint32_t> snapshot_mask(blocked);
+  ASSERT_NE(snapshot_mask.blocked_snapshot(), nullptr);
+
+  // Semantically identical mask without a snapshot: exercises the per-ID rebuild path.
+  RejectIdMask reject_mask(3);
+  EXPECT_EQ(reject_mask.blocked_snapshot(), nullptr);
+
+  auto snapshot_result = backend.search(VectorSearchRequest<float, uint32_t>{
+      .query_ = query.data(), .topk_ = 3, .candidate_budget_ = 5, .accept_mask_ = &snapshot_mask});
+  auto reject_result = backend.search(VectorSearchRequest<float, uint32_t>{
+      .query_ = query.data(), .topk_ = 3, .candidate_budget_ = 5, .accept_mask_ = &reject_mask});
+
+  ASSERT_EQ(snapshot_result.candidates_.size(), reject_result.candidates_.size());
+  for (size_t i = 0; i < snapshot_result.candidates_.size(); ++i) {
+    EXPECT_EQ(snapshot_result.candidates_[i].id_, reject_result.candidates_[i].id_);
+    EXPECT_FLOAT_EQ(snapshot_result.candidates_[i].distance_, reject_result.candidates_[i].distance_);
+    EXPECT_NE(snapshot_result.candidates_[i].id_, 3U);
+  }
 }
 
 TEST(LegacyGraphSearchBackendTest, QuantizedSearchUsesRawSpaceForExactDistances) {

@@ -38,6 +38,11 @@ class BlockedBitsetIdMask final : public IdMask<IDType> {
     return raw_id < blocked_->size() && !blocked_->get(raw_id);
   }
 
+  /** @copydoc IdMask::blocked_snapshot */
+  [[nodiscard]] auto blocked_snapshot() const -> const DynamicBitset * override {
+    return blocked_.get();
+  }
+
   /** @brief Return the internal-ID universe captured by this mask. */
   [[nodiscard]] auto size() const -> size_t { return blocked_->size(); }
 

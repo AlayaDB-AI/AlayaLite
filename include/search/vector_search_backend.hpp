@@ -11,6 +11,8 @@
 
 namespace alaya {
 
+class DynamicBitset;
+
 /** @brief Read-only result-admission mask expressed in internal IDs. */
 template <typename IDType>
 class IdMask {
@@ -20,6 +22,15 @@ class IdMask {
 
   /** @brief Return whether an ID may be emitted as a result. */
   [[nodiscard]] virtual auto accepts(IDType id) const -> bool = 0;
+
+  /**
+   * @brief Expose a contiguous blocked-ID snapshot when the mask owns one.
+   *
+   * Returns a bitset (set bit = rejected) covering internal IDs [0, size()), or nullptr when the
+   * mask cannot provide one. Backends may consume it directly instead of probing accepts() for
+   * every ID. The pointer stays valid for the lifetime of the mask.
+   */
+  [[nodiscard]] virtual auto blocked_snapshot() const -> const DynamicBitset * { return nullptr; }
 };
 
 /**

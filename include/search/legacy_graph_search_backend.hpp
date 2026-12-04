@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -37,9 +38,16 @@ class LegacyGraphCandidateCursor final : public CandidateCursor<IDType, Distance
       throw std::invalid_argument("legacy graph backend only supports the global domain");
     }
     if (request.accept_mask_ != nullptr) {
-      for (size_t raw_id = 0; raw_id < job->space_->get_data_num(); ++raw_id) {
-        if (!request.accept_mask_->accepts(static_cast<IDType>(raw_id))) {
-          blocked_.set(raw_id);
+      const auto *snapshot = request.accept_mask_->blocked_snapshot();
+      if (snapshot != nullptr && snapshot->size() == job->space_->get_data_num()) {
+        // Reuse the planner's ready-made blocked bits; copying keeps the mask owned by
+        // this cursor for its whole lifetime without a per-ID accepts() rebuild.
+        blocked_ = *snapshot;
+      } else {
+        for (size_t raw_id = 0; raw_id < job->space_->get_data_num(); ++raw_id) {
+          if (!request.accept_mask_->accepts(static_cast<IDType>(raw_id))) {
+            blocked_.set(raw_id);
+          }
         }
       }
       blocked_mask_ = &blocked_;
@@ -128,8 +136,15 @@ class LegacyGraphSearchBackend final : public VectorSearchBackend<DataType, IDTy
     auto budget = std::max(request.topk_, request.candidate_budget_);
     std::vector<IDType> ids(request.topk_, std::numeric_limits<IDType>::max());
     std::vector<DistanceType> distances(request.topk_, std::numeric_limits<DistanceType>::max());
-    auto blocked = make_blocked_mask(request.accept_mask_);
-    auto *blocked_mask = request.accept_mask_ == nullptr ? nullptr : &blocked;
+    const DynamicBitset *blocked_mask = nullptr;
+    std::optional<DynamicBitset> rebuilt;  // Owns the mask only when a snapshot cannot be reused.
+    if (request.accept_mask_ != nullptr) {
+      blocked_mask = direct_blocked_snapshot(request.accept_mask_);
+      if (blocked_mask == nullptr) {
+        rebuilt = make_blocked_mask(request.accept_mask_);
+        blocked_mask = &*rebuilt;
+      }
+    }
 
     if constexpr (is_rabitq_space_v<DistanceSpaceType>) {
       job_->rabitq_search_solo(request.query_,
@@ -196,6 +211,23 @@ class LegacyGraphSearchBackend final : public VectorSearchBackend<DataType, IDTy
     if (!request.domain_.is_global_) {
       throw std::invalid_argument("legacy graph backend only supports the global domain");
     }
+  }
+
+  /**
+   * @brief Return the mask's own blocked snapshot when it matches this backend's ID universe.
+   *
+   * The planner builds the accept mask over the same internal-ID universe, so its blocked bits are
+   * identical to make_blocked_mask()'s output and can be passed straight to GraphSearchJob, sparing
+   * a per-ID virtual accepts() rebuild. Returns nullptr when no size-compatible snapshot exists, in
+   * which case the caller rebuilds the mask.
+   */
+  [[nodiscard]] auto direct_blocked_snapshot(const IdMask<IDType> *accept_mask) const
+      -> const DynamicBitset * {
+    const auto *snapshot = accept_mask->blocked_snapshot();
+    if (snapshot != nullptr && snapshot->size() == job_->space_->get_data_num()) {
+      return snapshot;
+    }
+    return nullptr;
   }
 
   /** @brief Translate an allow-style interface mask into GraphSearchJob's blocked bitset. */
