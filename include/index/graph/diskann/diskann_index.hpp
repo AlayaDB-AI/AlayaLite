@@ -600,6 +600,10 @@ class DiskANNIndex {
    * scratch), so @p pipeline trades memory for I/O overlap; the search()/
    * update ThreadData pools are not touched.
    *
+   * With PQ the call holds the update lock for its whole duration: update
+   * APIs called from other threads wait until it returns. Plain search() and
+   * batch_search() calls are not blocked.
+   *
    * @p per_query_stats / @p per_query_us: optional arrays of @p n_queries.
    */
   void search_pipelined(const float *queries,
@@ -645,6 +649,17 @@ class DiskANNIndex {
     // is expanded), then cut the exact-sorted list to top_k below. Requesting
     // only top_k would pre-cut by PQ order — measurably worse recall.
     const uint32_t ask = std::max<uint32_t>(top_k, params.search_list_size);
+
+    // The query coroutines read PQ codes without pq_mutex_, which cannot be
+    // held across them (a shared_mutex must be released on the thread that
+    // locked it). Updates grow the code table (encode_pq_slot,
+    // allocate_and_encode_chunk), and growing it moves the whole table and
+    // frees the old one. Keep updates out for the whole call instead; every
+    // update API takes update_serial_mutex_ first.
+    std::unique_lock<std::mutex> update_guard;
+    if (use_pq) {
+      update_guard = std::unique_lock<std::mutex>(update_serial_mutex_);
+    }
 
     // One private ThreadData per in-flight coroutine, cached across calls: a
     // slot holds its td for the whole run, so no gate is needed, and reuse
@@ -696,9 +711,8 @@ class DiskANNIndex {
 
           SearchStats *stats = per_query_stats != nullptr ? &per_query_stats[qi] : nullptr;
           const float *query = queries + static_cast<uint64_t>(qi) * dim_;
-          // No pq_mutex_ across the coroutine (a shared_mutex may not be
-          // released on another thread) — safe by the dark-slot protocol, see
-          // run_update_search_async.
+          // No pq_mutex_ across the coroutine: update_guard above keeps the
+          // PQ code table from growing while queries are in flight.
           std::vector<std::pair<uint32_t, float>> results;
           if (use_pq) {
             results = co_await pq_beam_search_async(ctx,
@@ -2441,7 +2455,7 @@ class DiskANNIndex {
   SlotAllocator slot_alloc_;
   DiskUpdateContext update_ctx_;
   mutable std::shared_mutex update_mutex_;  ///< shared search, exclusive mutation
-  std::mutex update_serial_mutex_;
+  mutable std::mutex update_serial_mutex_;  ///< serializes update APIs and PQ search_pipelined
   std::mutex slot_mutex_;
   /// Searches hold the PQ lock shared for their whole beam search, so with a
   /// few concurrent searchers a reader-preferring lock would starve the
