@@ -21,12 +21,12 @@
 
 #include "index/graph/laser/common.hpp"
 #include "index/graph/laser/utils/memory.hpp"
-#include "utils/search/checked_id.hpp"
 #include "utils/search/search_buffer.hpp"
 
 namespace alaya::laser::buffer {
 
-using SearchBuffer = ::alaya::SearchBuffer<float, PID>;
+// LASER keeps its 64-byte aligned allocator for the beam buffer.
+using SearchBuffer = ::alaya::SearchBuffer<float, PID, memory::AlignedAllocator<float>>;
 
 /**
  * @brief Sorted buffer to store final k-NN search results.

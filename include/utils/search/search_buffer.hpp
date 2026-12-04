@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -32,8 +33,10 @@ namespace alaya {
  * @brief sorted linear buffer, used as beam set for graph-based ANN search. In symphonyqg,
  * the search buffer may contain duplicate id with different distances
  *
+ * @tparam Allocator Any allocator; it is rebound to the candidate type. LASER passes its
+ * 64-byte aligned allocator, the other indexes keep AlignedAlloc.
  */
-template <typename T = float, typename IDType = uint32_t>
+template <typename T = float, typename IDType = uint32_t, typename Allocator = AlignedAlloc<T>>
 class SearchBuffer {
   using PID = IDType;
 
@@ -45,8 +48,12 @@ class SearchBuffer {
     ANNCand(PID id, T distance) : id_(id), distance_(distance) {}
   };
 
+  using CandVector =
+      std::vector<ANNCand,
+                  typename std::allocator_traits<Allocator>::template rebind_alloc<ANNCand>>;
+
  private:
-  std::vector<ANNCand, AlignedAlloc<ANNCand>> data_;
+  CandVector data_;
   size_t size_ = 0, cur_ = 0, capacity_ = 0;
 
   [[nodiscard]] auto binary_search(T dist) const {
@@ -62,7 +69,9 @@ class SearchBuffer {
   }
 
  public:
-  static_assert(search::CheckedId<IDType>, "SearchBuffer IDs must be integral and at least 32 bits.");
+  static_assert(search::CheckedId<IDType>,
+                "SearchBuffer IDs must be integral and at least 32 bits wide; the top bit is "
+                "reserved as the checked marker.");
   static_assert(std::is_trivially_copyable_v<ANNCand>,
                 "SearchBuffer candidates must remain trivially copyable for memmove.");
 
@@ -126,7 +135,7 @@ class SearchBuffer {
     this->capacity_ = new_size;
     size_ = 0;
     cur_ = 0;
-    data_ = std::vector<ANNCand, AlignedAlloc<ANNCand>>(capacity_ + 1);
+    data_ = CandVector(capacity_ + 1);
   }
 
   void copy_results_to(PID *knn, size_t knn_size) const {
@@ -141,9 +150,7 @@ class SearchBuffer {
     }
   }
 
-  [[nodiscard]] auto id(size_t index) const -> PID {
-    return search::checked_id(data_[index].id_);
-  }
+  [[nodiscard]] auto id(size_t index) const -> PID { return search::checked_id(data_[index].id_); }
 
   [[nodiscard]] auto dist(size_t index) const -> T { return data_[index].distance_; }
 
@@ -161,7 +168,7 @@ class SearchBuffer {
   // judge if dist can be inserted into buffer
   [[nodiscard]] auto is_full(T dist) const -> bool { return dist > top_dist(); }
 
-  auto data() -> const std::vector<ANNCand, AlignedAlloc<ANNCand>> & { return data_; }
+  auto data() -> const CandVector & { return data_; }
 
   auto size() const -> size_t { return size_; }
 };

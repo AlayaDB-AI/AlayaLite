@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -32,34 +33,44 @@
 
 namespace alaya {
 
-/** Hash set used to record visited vertices during graph search. */
-class HashBasedBooleanSet {
+/**
+ * Hash set used to record visited vertices during graph search.
+ *
+ * @tparam Allocator Allocator for the open-addressing table. Callers keep the
+ * allocator they used before the consolidation: the RaBitQ-based indexes use
+ * AlignedAlloc, LASER uses its 64-byte aligned allocator so that each search
+ * thread does not reserve a 2 MiB huge page for a table of a few KiB.
+ */
+template <typename Allocator = AlignedAlloc<uint32_t>>
+class BasicHashBasedBooleanSet {
  private:
   using PID = uint32_t;
+  using Table =
+      std::vector<PID, typename std::allocator_traits<Allocator>::template rebind_alloc<PID>>;
   static constexpr PID kEmptyHashId = 0xFFFFFFFF;
   size_t table_size_ = 0;
   PID mask_ = 0;
-  std::vector<PID, AlignedAlloc<PID>> table_;
+  Table table_;
   std::unordered_set<PID> stl_hash_;
 
   [[nodiscard]] auto hash1(PID value) const -> PID { return value & mask_; }
 
  public:
-  HashBasedBooleanSet() = default;
+  BasicHashBasedBooleanSet() = default;
 
-  HashBasedBooleanSet(const HashBasedBooleanSet &other)
+  BasicHashBasedBooleanSet(const BasicHashBasedBooleanSet &other)
       : table_size_(other.table_size_),
         mask_(other.mask_),
         table_(other.table_),
         stl_hash_(other.stl_hash_) {}
 
-  HashBasedBooleanSet(HashBasedBooleanSet &&other) noexcept
+  BasicHashBasedBooleanSet(BasicHashBasedBooleanSet &&other) noexcept
       : table_size_(other.table_size_),
         mask_(other.mask_),
         table_(std::move(other.table_)),
         stl_hash_(std::move(other.stl_hash_)) {}
 
-  auto operator=(HashBasedBooleanSet &&other) noexcept -> HashBasedBooleanSet & {
+  auto operator=(BasicHashBasedBooleanSet &&other) noexcept -> BasicHashBasedBooleanSet & {
     table_size_ = other.table_size_;
     mask_ = other.mask_;
     table_ = std::move(other.table_);
@@ -67,7 +78,7 @@ class HashBasedBooleanSet {
     return *this;
   }
 
-  explicit HashBasedBooleanSet(size_t size) {
+  explicit BasicHashBasedBooleanSet(size_t size) {
     size_t bit_size = 0;
     for (size_t bit = size; bit != 0; bit >>= 1) {
       ++bit_size;
@@ -81,7 +92,7 @@ class HashBasedBooleanSet {
     if (hash1(static_cast<PID>(table_size)) != 0) {
       std::cerr << "[WARN] table size is not 2^N :  " << table_size << '\n';
     }
-    table_ = std::vector<PID, AlignedAlloc<PID>>(table_size);
+    table_ = Table(table_size);
     std::fill(table_.begin(), table_.end(), kEmptyHashId);
     stl_hash_.clear();
   }
@@ -111,6 +122,8 @@ class HashBasedBooleanSet {
     }
   }
 };
+
+using HashBasedBooleanSet = BasicHashBasedBooleanSet<>;
 
 }  // namespace alaya
 

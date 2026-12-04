@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <cstdint>
+
+#include "index/graph/laser/utils/memory.hpp"
 #include "utils/hashset.hpp"
 
 namespace alaya::laser {
-using HashBasedBooleanSet = ::alaya::HashBasedBooleanSet;
+// LASER keeps its 64-byte aligned allocator; see BasicHashBasedBooleanSet.
+using HashBasedBooleanSet = ::alaya::BasicHashBasedBooleanSet<memory::AlignedAllocator<uint32_t>>;
 }  // namespace alaya::laser
