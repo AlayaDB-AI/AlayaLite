@@ -40,8 +40,8 @@ def _lock_path_text(path):
 def _open_worker(path, queue):
     try:
         DiskCollection.open(str(path))
-    # pylint: disable=broad-exception-caught
-    except BaseException as exc:  # noqa: BLE001 - subprocess must serialize all failures.
+    except BaseException as exc:  # pylint: disable=broad-exception-caught
+        # The subprocess must report every failure, BaseException included, through the queue.
         queue.put((type(exc).__name__, str(exc)))
         return
     queue.put(("NO_ERROR", ""))
@@ -116,8 +116,8 @@ def _ctor_worker(path, queue):
         queue.put(("OK", ""))
         del col
         return
-    # pylint: disable=broad-exception-caught
-    except BaseException as exc:  # noqa: BLE001 - serialize across process boundary
+    except BaseException as exc:  # pylint: disable=broad-exception-caught
+        # Report every failure across the process boundary.
         queue.put((type(exc).__name__, str(exc)))
 
 

@@ -86,7 +86,6 @@ def ask_llm(
                         yield line_str
 
             return generate
-    # pylint: disable=broad-exception-caught
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         print(f"Error during requesting: {e}")
         return ""

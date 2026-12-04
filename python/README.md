@@ -74,7 +74,7 @@ You can initialize a client in following ways:
 client = Client()
 
 # Initialize the client with a URL to load data from disk
-client = Client(url='/path/to/your/directory')
+client = Client(url="/path/to/your/directory")
 ```
 * `list_collections()`: Returns a list of all collection names currently managed by the client.
 * `list_indices()`: Returns a list of all index names currently managed by the client.
@@ -83,10 +83,10 @@ client = Client(url='/path/to/your/directory')
 Get a collection object or an index object
 ```python
 # Get a collection by name
-collection = client.get_collection(name='your_collection_name')
+collection = client.get_collection(name="your_collection_name")
 
 # Get an index by name
-index = client.get_index(name='your_index_name')
+index = client.get_index(name="your_index_name")
 ```
 * `get_collection(name: str)`: Retrieves a collection by name.
 * `get_index(name: str)`: Retrieves an index by name.
@@ -108,20 +108,20 @@ new_index = client.create_index(name='new_index_name', index_type='your_index_ty
 We also provide interfaces for "getting or creating" interface:
 ```python
 # Get or create a collection
-collection = client.get_or_create_collection(name='your_collection_name')
+collection = client.get_or_create_collection(name="your_collection_name")
 
 # Get or create an index
-index = client.get_or_create_index(name='your_index_name')
+index = client.get_or_create_index(name="your_index_name")
 ```
 
 ### Delete a collection
 In addition, you can deleting a collection or an index by following ways:
 ```python
 # Delete a collection
-client.delete_collection(collection_name='your_collection_name', delete_on_disk=True)
+client.delete_collection(collection_name="your_collection_name", delete_on_disk=True)
 
 # Delete an index
-client.delete_index(index_name='your_index_name', delete_on_disk=True)
+client.delete_index(index_name="your_index_name", delete_on_disk=True)
 ```
 
 * `delete_collection(collection_name: str, delete_on_disk: bool)`: Deletes a collection by name you maintained in memory. Optionally, it can also delete the collection from disk. Raises a RuntimeError if the collection does not exist.
@@ -138,10 +138,10 @@ client.reset()
 When you want to save all collections and indices for persistence, you can use the following interface:
 ```python
 # Save a collection
-client.save_collection(collection_name='your_collection_name')
+client.save_collection(collection_name="your_collection_name")
 
 # Save an index
-client.save_index(index_name='your_index_name')
+client.save_index(index_name="your_index_name")
 ```
 
 * `save_collection(collection_name: str)`: Saves a collection to disk. The collection schema will be stored in a JSON file. Raises a RuntimeError if the client is not initialized with a URL or the collection does not exist.
@@ -156,14 +156,14 @@ You can initialize a Collection instance like this:
 ```python
 from alayalite import Collection
 
-collection = Collection(name='your_collection_name')
+collection = Collection(name="your_collection_name")
 ```
 The `__init__` method creates an empty structure to hold the collection's data, including raw document and embeddings.
 
 ### Insert to a collection
 To add new documents to the collection, you can use the insert method:
 ```python
-items = [(1, 'document1', [1.0, 2.0, 3.0], {'category': 'A'}), (2, 'document2', [4.0, 5.0, 6.0], {'category': 'B'})]
+items = [(1, "document1", [1.0, 2.0, 3.0], {"category": "A"}), (2, "document2", [4.0, 5.0, 6.0], {"category": "B"})]
 
 collection.insert(items)
 ```
@@ -172,7 +172,10 @@ collection.insert(items)
 ### Upsert to a collection
 If you want to insert new items or update existing ones if ids already exist, the upsert method is available:
 ```python
-items = [(1, 'updated_document1', [1.1, 2.1, 3.1], {'category': 'A'}), (3, 'document3', [7.0, 8.0, 9.0], {'category': 'C'})]
+items = [
+    (1, "updated_document1", [1.1, 2.1, 3.1], {"category": "A"}),
+    (3, "document3", [7.0, 8.0, 9.0], {"category": "C"}),
+]
 
 collection.upsert(items)
 ```
@@ -193,7 +196,7 @@ results = collection.batch_query(vectors, limit, ef_search, num_threads)
 ### Filter query in a collection
 If you want to filter data based on metadata, you can use the filter_query method:
 ```python
-filter = {'category': ['A', 'B'], 'status': 1}
+filter = {"category": ["A", "B"], "status": 1}
 
 filtered_results = collection.filter_query(filter, 10)
 ```
@@ -213,7 +216,7 @@ collection.delete_by_id(ids)
 If you want to delete items based on metadata filters, the `delete_by_filter` method is available:
 
 ```python
-filter = {'category': 'A'}
+filter = {"category": "A"}
 
 collection.delete_by_filter(filter)
 ```
@@ -222,7 +225,7 @@ collection.delete_by_filter(filter)
 ### Save a collection
 To save the collection to disk for future use, you can use the save method:
 ```python
-url = '/path/to/save/collection'
+url = "/path/to/save/collection"
 
 collection.save(url)
 ```
@@ -231,8 +234,8 @@ collection.save(url)
 ### Load a collection
 To load a previously saved collection from disk, you can use the load class method:
 ```python
-url = '/path/where/collection/is/stored'
-name = 'your_collection_name'
+url = "/path/where/collection/is/stored"
+name = "your_collection_name"
 
 loaded_collection = Collection.load(url, name)
 ```
@@ -253,7 +256,7 @@ index = Index()
 
 # Initialize with a custom name and custom parameters
 params = IndexParams()
-index = Index(name='your_index_name', params=params)
+index = Index(name="your_index_name", params=params)
 ```
 * The `__init__` method takes an optional name (default is "default") and params (an instance of IndexParams). The index is not fully initialized at this point; it's a late - initialization process. In particular, the dimension, data type, et al. is not known until it is fitted or the first vector is inserted. In addition, you can set the parameter to set the metric type or restrict the index type, data type, et al.
 
@@ -261,6 +264,7 @@ index = Index(name='your_index_name', params=params)
 To build the index with a set of vectors, use the fit method:
 ```python
 import numpy as np
+
 vectors = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
 ef_construction = 100
 num_threads = 1
@@ -329,7 +333,7 @@ dim = index.get_dim()
 ### Save an index
 To save the index to disk, use the save method:
 ```python
-url = '/path/to/save/index'
+url = "/path/to/save/index"
 index_metadata = index.save(url)
 ```
 * `save(url: str)`: Saves the index to the specified directory. It returns a dictionary containing metadata about the saved index.
@@ -337,8 +341,8 @@ index_metadata = index.save(url)
 ### Load an index
 To load an existing index from disk, use the load class method:
 ```python
-url = '/path/where/index/is/stored'
-name = 'your_index_name'
+url = "/path/where/index/is/stored"
+name = "your_index_name"
 loaded_index = Index.load(url, name)
 ```
 * `load(url: str, name: str)`: Loads an index from the specified directory. It returns an instance of the Index class with the loaded index data.
@@ -371,7 +375,7 @@ bash build_support/pyinstall.sh
 ### 3. Training the Dataset
 
 ```Python
-max_nbrs       = 32
+max_nbrs = 32
 fit_thread_num = 96
 
 client.fit(base_data, max_nbrs, fit_thread_num)
@@ -407,15 +411,15 @@ client.fit(base_data, max_nbrs, fit_thread_num)
 Perform batch and single searches as follows:
 
 ```Python
-topk          = 10
-ef            = 100
+topk = 10
+ef = 100
 search_thread = 32
 
 # batch search
 results = client.batch_search(query_data, topk, ef, search_thread)
 
 # single search
-result  = client.search(query_data[0], topk, ef)
+result = client.search(query_data[0], topk, ef)
 ```
 
 > ```Python

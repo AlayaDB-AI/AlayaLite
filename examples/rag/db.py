@@ -40,8 +40,7 @@ def insert_text(
         collection = client.get_or_create_collection(collection_name)
         items = [(str(i), chunks[i], embeddings[i], None) for i in range(len(chunks))]
         collection.insert(items)
-        # pylint: disable=broad-exception-caught
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         print(f"Error during index creation: {e}")
         traceback.print_exc()
         return False
@@ -60,8 +59,7 @@ def query_text(collection_name: str, embed_model_path: str, query: str, top_k=5)
             # return type: DataFrame[id, document, distance, metadata]
             query_result = collection.batch_query(processed_query, top_k)
             retrieved_docs = "\n\n".join(query_result["document"][0])
-    # pylint: disable=broad-exception-caught
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         print(f"Error during retrieval: {e}")
         traceback.print_exc()
 
