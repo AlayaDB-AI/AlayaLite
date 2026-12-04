@@ -7,6 +7,7 @@ This module defines the Collection class, which manages documents,
 their embeddings, and the associated vector index.
 """
 
+import copy
 import os
 import shutil
 from typing import List, Optional, Union
@@ -250,6 +251,8 @@ class Collection:
         """
         Inserts multiple documents and their embeddings into the collection.
 
+        The first batch builds the index through fit().
+
         Args:
             items: List of tuples (item_id, document, embedding, metadata)
         """
@@ -257,41 +260,21 @@ class Collection:
             return
 
         if self.__index_py is None:
-            _, _, first_embedding, _ = items[0]
-            dt = valid_dtype(np.asarray(first_embedding).dtype)
-            self.__index_params.data_type = dt
-
-            self.__index_params.fill_none_values()
-
-            # Collection always requires scalar data storage
-            self.__index_params.has_scalar_data = True
-
-            # Prepare batch data
-            vectors = np.array([item[2] for item in items], dtype=dt)
-            item_ids = [item[0] for item in items]
-            documents = [item[1] for item in items]
-            metadata_list = [item[3] for item in items]
+            item_ids, documents, embeddings, metadata_list = zip(*items)
+            dtype = valid_dtype(np.asarray(embeddings[0]).dtype)
             self.fit(
-                vectors,
-                num_threads=self.__index_params.build_threads,
-                item_ids=item_ids,
-                documents=documents,
-                metadata_list=metadata_list,
-                ef_construction=400,
+                np.asarray(embeddings, dtype=dtype),
+                item_ids=list(item_ids),
+                documents=list(documents),
+                metadata_list=list(metadata_list),
             )
-        else:
-            # Incremental insert with scalar data
-            cpp_index = self._get_cpp_index()
-            for item_id, document, embedding, metadata in items:
-                vec = np.array(embedding, dtype=self.__index_py.get_dtype())
-                vec = normalize_vectors_for_cosine_metric(vec, self.__index_params.metric)
-                cpp_index.insert(
-                    vec,
-                    100,  # ef
-                    _normalize_item_id(item_id),
-                    document,
-                    metadata or {},
-                )
+            return
+
+        cpp_index = self._get_cpp_index()
+        for item_id, document, embedding, metadata in items:
+            vec = np.array(embedding, dtype=self.__index_py.get_dtype())
+            vec = normalize_vectors_for_cosine_metric(vec, self.__index_params.metric)
+            cpp_index.insert(vec, 100, _normalize_item_id(item_id), document, metadata or {})
 
     def fit(
         self,
@@ -304,95 +287,63 @@ class Collection:
         num_threads: Optional[int] = None,
     ) -> None:
         """
-        Build the collection directly from columnar inputs.
+        Builds an empty collection from columnar data in one pass.
 
-        This avoids constructing a large intermediate ``List[tuple]`` before the
-        first build and is the preferred path for large ``.npy + .jsonl`` datasets.
-
-        ``fit`` is a one-shot initial build: it may only be called on an empty
-        collection. Calling it on a collection that already holds data -- whether
-        that data was added through ``fit``, ``insert``/``upsert``, or loaded from
-        disk -- raises ``RuntimeError``; use ``insert``/``upsert`` to add to an
-        existing collection. Item IDs are normalized to ``str``, matching
-        ``insert`` and ``upsert``, so an integer ID and its string form address
-        the same record. If the underlying build fails (for example on a
-        duplicate item ID), the collection is left empty and remains retryable.
+        Unlike insert(), this takes the vectors as one matrix and the other fields
+        as parallel lists, so a large dataset never becomes a list of tuples.
+        The collection's data type follows ``vectors``. Item IDs are stored as
+        strings, as insert() and upsert() do, and default to the row numbers.
+        If the build fails the collection stays empty and fit() can be retried.
 
         Args:
-            vectors: 2D vector matrix.
-            item_ids: Optional external IDs. Defaults to row indices.
-            documents: Optional document strings. Defaults to empty strings.
-            metadata_list: Optional metadata dicts. Defaults to empty dicts.
-            ef_construction: Construction parameter for the initial index build.
-            num_threads: Optional build thread override.
+            vectors: 2D vector matrix, one row per item.
+            item_ids: External IDs. Defaults to the row numbers.
+            documents: Document strings. Defaults to empty strings.
+            metadata_list: Metadata dicts. Defaults to empty dicts.
+            ef_construction: Candidate list size while building the graph.
+            num_threads: Build threads. Defaults to ``index_params.build_threads``, then 1.
+
+        Raises:
+            RuntimeError: If the collection already holds data; use insert() or upsert().
         """
-        if self.__index_py is not None or self.__cpp_index is not None:
-            raise RuntimeError("Collection index is already initialized")
+        if self.__index_py is not None:
+            raise RuntimeError("Collection already holds data; use insert() or upsert() to add more")
 
-        vectors_arr = np.asarray(vectors)
-        _assert(vectors_arr.ndim == 2, "vectors must be a 2D array")
-        data_size = vectors_arr.shape[0]
-
-        if data_size == 0:
+        vectors = np.asarray(vectors)
+        _assert(vectors.ndim == 2, "vectors must be a 2D array")
+        rows = len(vectors)
+        if rows == 0:
             return
 
-        if item_ids is None:
-            item_ids = [str(i) for i in range(data_size)]
-        else:
-            _assert(len(item_ids) == data_size, "item_ids length must match vectors rows")
-            item_ids = [_normalize_item_id(item_id) for item_id in item_ids]
+        item_ids = [str(i) for i in range(rows)] if item_ids is None else [_normalize_item_id(i) for i in item_ids]
+        documents = [""] * rows if documents is None else ["" if doc is None else str(doc) for doc in documents]
+        metadata_list = [{} for _ in range(rows)] if metadata_list is None else [dict(m or {}) for m in metadata_list]
+        for name, column in (("item_ids", item_ids), ("documents", documents), ("metadata_list", metadata_list)):
+            _assert(len(column) == rows, f"{name} has {len(column)} entries for {rows} vectors")
+        if num_threads is None:
+            num_threads = self.__index_params.build_threads or 1
+        _assert(num_threads > 0, "num_threads must be greater than 0")
 
-        if documents is None:
-            documents = [""] * data_size
-        else:
-            _assert(len(documents) == data_size, "documents length must match vectors rows")
-            documents = ["" if document is None else str(document) for document in documents]
-
-        if metadata_list is None:
-            metadata_list = [{} for _ in range(data_size)]
-        else:
-            _assert(len(metadata_list) == data_size, "metadata_list length must match vectors rows")
-            metadata_list = [{} if metadata is None else dict(metadata) for metadata in metadata_list]
-
-        # Snapshot the params we are about to mutate so that a failed build
-        # leaves the collection in its original, retryable state.
-        previous_data_type = self.__index_params.data_type
-        previous_has_scalar_data = self.__index_params.has_scalar_data
-
-        if self.__index_params.data_type is None:
-            self.__index_params.data_type = vectors_arr.dtype
-
-        self.__index_params.fill_none_values()
-        self.__index_params.has_scalar_data = True
-
-        build_threads = num_threads if num_threads is not None else self.__index_params.build_threads
-        if build_threads is None:
-            build_threads = 1
-        else:
-            _assert(build_threads > 0, "num_threads must be greater than 0")
-
-        # Build into a local index and only publish it on success. Assigning
-        # __index_py up front would leave an unfitted index behind on failure,
-        # and every later insert() would then raise "backend unavailable".
-        index = Index(self.__name, self.__index_params)
+        # Build on a copy of the parameters and publish them only with a fitted index.
+        params = copy.deepcopy(self.__index_params)
+        params.data_type = valid_dtype(vectors.dtype)
+        params.fill_none_values()
+        params.has_scalar_data = True
+        index = Index(self.__name, params)
         try:
             index.fit(
-                vectors_arr,
+                vectors,
                 ef_construction=ef_construction,
-                num_threads=build_threads,
+                num_threads=num_threads,
                 item_ids=item_ids,
                 documents=documents,
                 metadata_list=metadata_list,
             )
-        except Exception:  # pylint: disable=broad-exception-caught
-            try:
-                index.close()
-            except (AttributeError, RuntimeError):
-                pass
-            self.__index_params.data_type = previous_data_type
-            self.__index_params.has_scalar_data = previous_has_scalar_data
+        except Exception:
+            index.close()
             raise
 
+        self.__index_params = params
         self.__index_py = index
         self.__cpp_index = index.get_cpp_index()
         self._maybe_persist_schema_for_recovery()

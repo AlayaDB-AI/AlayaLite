@@ -180,7 +180,7 @@ class TestCollection(unittest.TestCase):
         """fit() is a one-shot initial build and refuses an already-populated collection."""
         self.collection.insert([("a", "Document A", np.array([0.1, 0.2, 0.3], dtype=np.float32), {})])
 
-        with self.assertRaisesRegex(RuntimeError, "already initialized"):
+        with self.assertRaisesRegex(RuntimeError, "already holds data"):
             self.collection.fit(np.array([[0.4, 0.5, 0.6]], dtype=np.float32), item_ids=["b"])
 
         # The existing data is untouched.
