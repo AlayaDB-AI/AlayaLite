@@ -7,7 +7,11 @@ ROOT_DIR="$(realpath "$SCRIPT_DIR/../../..")"
 BUILD_DIR="${ROOT_DIR}/build"
 BUILD_JOBS="${BUILD_JOBS:-4}"
 CTEST_JOBS="${CTEST_JOBS:-4}"
-CTEST_LABELS="${CTEST_LABELS:-unit|storage|recovery|simd|space|utils}"
+# Every label that tags a test built from COVERAGE_TARGETS below; python/tests/ci checks that they match.
+CTEST_LABELS="${CTEST_LABELS:-executor|index|storage|recovery|simd|space|utils}"
+# Optional directory that survives between runs. The executor and index tests download siftsmall into
+# <build>/tests/data on first use; pointing that directory here lets CI cache the download.
+TEST_DATA_DIR="${TEST_DATA_DIR:-}"
 CTEST_EXCLUDE_REGEX="${CTEST_EXCLUDE_REGEX:-}"
 GCOV_TOOL="${GCOV_TOOL:-/usr/bin/gcov-13}"
 CMAKE_LAUNCHER_ARGS=()
@@ -68,6 +72,10 @@ COVERAGE_TARGETS=(
 
 # rebuild the project
 rm -rf "${BUILD_DIR}" && mkdir -p "${BUILD_DIR}" && cd "${BUILD_DIR}"
+if [[ -n "${TEST_DATA_DIR}" ]]; then
+  mkdir -p "${TEST_DATA_DIR}" "${BUILD_DIR}/tests"
+  ln -s "${TEST_DATA_DIR}" "${BUILD_DIR}/tests/data"
+fi
 cmake .. \
   -DBUILD_TESTING=ON \
   -DBUILD_PYTHON=OFF \
