@@ -2,12 +2,20 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#include "index/graph/graph.hpp"
+#include "index/graph/laser/utils/buffer.hpp"
+#include "third_party/ngt/hashset.hpp"
 #include "utils/query_utils.hpp"
 #include "utils/rabitq_utils/search_utils/hashset.hpp"
 #include "utils/search/checked_id.hpp"
 #include "utils/search/visited_set.hpp"
 #include "utils/thread_pool.hpp"
 #include <gtest/gtest.h>
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <utility>
 
 namespace alaya {
 
@@ -203,6 +211,124 @@ TEST(HashBasedBooleanSetTest, HandlesCollisionsAndClear) {
   EXPECT_FALSE(visited.get(1));
   EXPECT_FALSE(visited.get(9));
   EXPECT_FALSE(visited.get(17));
+}
+
+TEST(SearchBufferAccessTest, AccessorsReturnIdsWithoutTheCheckedMarker) {
+  SearchBuffer<float, uint32_t> buffer(3);
+  EXPECT_EQ(buffer.top_dist(), std::numeric_limits<float>::max());
+  buffer.insert(7, 0.7F);
+  buffer.insert(5, 0.5F);
+  buffer.insert(9, 0.9F);
+
+  EXPECT_TRUE(buffer.is_full());
+  EXPECT_FLOAT_EQ(buffer.top_dist(), 0.9F);
+  EXPECT_TRUE(buffer.is_full(1.0F));
+  EXPECT_EQ(buffer.top(), 5U);
+  EXPECT_EQ(buffer.pop(), 5U);
+  EXPECT_EQ(buffer.next_id(), 7U);
+
+  // The popped entry carries the checked marker internally; accessors hide it.
+  EXPECT_TRUE(search::is_checked(buffer.data()[0].id_));
+  EXPECT_EQ(buffer.id(0), 5U);
+  EXPECT_FLOAT_EQ(buffer.dist(0), 0.5F);
+
+  uint32_t ids[3] = {};
+  buffer.copy_results_to(ids);
+  EXPECT_EQ(ids[0], 5U);
+  EXPECT_EQ(ids[1], 7U);
+  EXPECT_EQ(ids[2], 9U);
+}
+
+TEST(SearchBufferAccessTest, LaserAliasPopsInDistanceOrder) {
+  laser::buffer::SearchBuffer buffer(2);
+  buffer.insert(4, 0.4F);
+  buffer.insert(2, 0.2F);
+  EXPECT_EQ(buffer.pop(), 2U);
+  EXPECT_EQ(buffer.pop(), 4U);
+  EXPECT_FALSE(buffer.has_next());
+}
+
+TEST(HashBasedBooleanSetTest, CopyAndMoveKeepContents) {
+  HashBasedBooleanSet visited(1000);
+  visited.set(3);
+  visited.set(3);
+  visited.set(3 + 1024);  // same slot as 3 in the 1,024-entry table, so it overflows
+  ASSERT_TRUE(visited.get(3));
+  ASSERT_TRUE(visited.get(3 + 1024));
+
+  HashBasedBooleanSet copy(visited);
+  EXPECT_TRUE(copy.get(3));
+  EXPECT_TRUE(copy.get(3 + 1024));
+  EXPECT_FALSE(copy.get(4));
+
+  HashBasedBooleanSet moved(std::move(copy));
+  EXPECT_TRUE(moved.get(3));
+  EXPECT_TRUE(moved.get(3 + 1024));
+
+  HashBasedBooleanSet assigned;
+  assigned = std::move(moved);
+  EXPECT_TRUE(assigned.get(3));
+  EXPECT_TRUE(assigned.get(3 + 1024));
+  EXPECT_FALSE(assigned.get(5));
+}
+
+TEST(HashBasedBooleanSetTest, NonPowerOfTwoTableStillRecordsIds) {
+  HashBasedBooleanSet visited;
+  visited.initialize(6);  // warns: the mask assumes a power-of-two table
+  visited.set(1);
+  EXPECT_TRUE(visited.get(1));
+  EXPECT_FALSE(visited.get(2));
+}
+
+TEST(HashBasedBooleanSetTest, LaserAliasRecordsIds) {
+  laser::HashBasedBooleanSet visited(10000);
+  visited.set(42);
+  EXPECT_TRUE(visited.get(42));
+  EXPECT_FALSE(visited.get(43));
+  visited.clear();
+  EXPECT_FALSE(visited.get(42));
+}
+
+TEST(InitializeSearchTest, EntryPointsSeedBufferOnce) {
+  Graph<float, uint32_t> graph(4, 2);
+  graph.eps_ = {1, 3, 1};
+  SearchBuffer<float, uint32_t> pool(4);
+  DenseVisitedSet visited(4);
+
+  graph.initialize_search(pool, visited, [](uint32_t id) { return static_cast<float>(id); });
+
+  EXPECT_EQ(pool.size(), 2U);
+  EXPECT_EQ(pool.id(0), 1U);
+  EXPECT_EQ(pool.id(1), 3U);
+  EXPECT_TRUE(visited.get(1));
+  EXPECT_TRUE(visited.get(3));
+  EXPECT_FALSE(visited.get(0));
+}
+
+TEST(InitializeSearchTest, OverlayGraphDescendsToClosestNode) {
+  Graph<float, uint32_t> graph(4, 2);
+  graph.overlay_graph_ = std::make_unique<Graph<float, uint32_t>::OverlayGraphType>(4, 2);
+  auto &overlay = *graph.overlay_graph_;
+  overlay.ep_ = 0;
+  overlay.set_level(0, 1);
+  overlay.lists_[0] = {2, static_cast<uint32_t>(-1)};
+  overlay.lists_[2] = {static_cast<uint32_t>(-1), static_cast<uint32_t>(-1)};
+  SearchBuffer<float, uint32_t> pool(4);
+  DenseVisitedSet visited(4);
+
+  // Distance to node 3: the upper level moves from the entry 0 to node 2.
+  auto dist = [](uint32_t id) { return static_cast<float>(id > 3 ? id - 3 : 3 - id); };
+  graph.initialize_search(pool, visited, dist);
+
+  ASSERT_EQ(pool.size(), 1U);
+  EXPECT_EQ(pool.id(0), 2U);
+  EXPECT_FLOAT_EQ(pool.dist(0), 1.0F);
+  EXPECT_TRUE(visited.get(2));
+  EXPECT_FALSE(visited.get(0));
+
+  // A second call finds the node already visited and adds nothing.
+  graph.initialize_search(pool, visited, dist);
+  EXPECT_EQ(pool.size(), 1U);
 }
 
 TEST(CheckedIdTest, Supports32BitAnd64BitIds) {
