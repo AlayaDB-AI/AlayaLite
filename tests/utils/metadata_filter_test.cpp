@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#include "utils/metadata_filter_matcher.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <filesystem>
@@ -10,6 +9,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "scalar/id_set_algebra.hpp"
+#include "utils/metadata_filter_matcher.hpp"
 
 namespace alaya {
 namespace fs = std::filesystem;
@@ -95,6 +96,21 @@ void expect_matches(const std::vector<uint8_t> &matches, const std::vector<uint8
 }
 
 }  // namespace
+
+TEST(ScalarIdSetAlgebraTest, ComputesSortedSetOperationsAndComplement) {
+  EXPECT_EQ(ScalarIdSetAlgebra<TestID>::intersect({0, 2, 3}, {1, 2, 3}),
+            (std::vector<TestID>{2, 3}));
+  EXPECT_EQ(ScalarIdSetAlgebra<TestID>::unite({0, 2}, {1, 2, 3}),
+            (std::vector<TestID>{0, 1, 2, 3}));
+
+  auto [allow, matched_count] = ScalarIdSetAlgebra<TestID>::complement({1, 3}, 5);
+  EXPECT_EQ(matched_count, 3U);
+  EXPECT_TRUE(allow.get(0));
+  EXPECT_FALSE(allow.get(1));
+  EXPECT_TRUE(allow.get(2));
+  EXPECT_FALSE(allow.get(3));
+  EXPECT_TRUE(allow.get(4));
+}
 
 TEST(MetadataFilterConditionTest, EvaluatesAllComparisonOperators) {
   const MetadataMap metadata = {
@@ -251,7 +267,7 @@ TEST_F(MetadataFilterExecutorTest, EmptyFilterMatchesEverything) {
   EXPECT_FALSE(executor.has_index_fast_path());
   EXPECT_EQ(executor.data_num(), 4U);
   EXPECT_TRUE(executor.match(0));
-  EXPECT_TRUE(executor.match(99));
+  EXPECT_FALSE(executor.match(99));
 
   const std::vector<TestID> ids = {0, 1, 3};
   const auto subset_result = executor.build_blocked_bitset(ids);
@@ -310,6 +326,150 @@ TEST_F(MetadataFilterExecutorTest, FullBitsetUsesIndexFastPathForIndexedFilters)
   expect_mask(result, {false, true, false, true});
 }
 
+TEST_F(MetadataFilterExecutorTest, IndexedAndFiltersIntersectCandidateSets) {
+  auto storage = make_storage({"category", "age"});
+
+  MetadataFilter filter;
+  filter.add_eq("category", std::string("books")).add_ge("age", int64_t(30));
+
+  MetadataFilterExecutor<TestID> executor(filter, storage.get(), 4);
+  EXPECT_TRUE(executor.has_index_fast_path());
+  EXPECT_TRUE(executor.index_fast_path_is_exact());
+  EXPECT_EQ(executor.indexed_ids(), (std::vector<TestID>{2}));
+
+  const auto result = executor.build_blocked_bitset();
+  EXPECT_EQ(result.matched_count_, 1U);
+  expect_mask(result, {true, true, false, true});
+}
+
+TEST_F(MetadataFilterExecutorTest, IndexedOrFiltersUnionCandidateSets) {
+  auto storage = make_storage({"category", "age"});
+
+  MetadataFilter filter;
+  filter.logic_op = LogicOp::OR;
+  filter.add_eq("category", std::string("games")).add_ge("age", int64_t(40));
+
+  MetadataFilterExecutor<TestID> executor(filter, storage.get(), 4);
+  EXPECT_TRUE(executor.has_index_fast_path());
+  EXPECT_TRUE(executor.index_fast_path_is_exact());
+  EXPECT_TRUE(executor.index_fast_path_uses_materialized_ids());
+  EXPECT_EQ(executor.indexed_ids(), (std::vector<TestID>{1, 3}));
+  EXPECT_EQ(executor.indexed_count(), 2U);
+  EXPECT_FALSE(executor.match(0));
+  EXPECT_TRUE(executor.match(1));
+  EXPECT_FALSE(executor.match(2));
+  EXPECT_TRUE(executor.match(3));
+
+  std::vector<TestID> visited_ids;
+  executor.visit_index_fast_path_ids([&visited_ids](TestID id) {
+    visited_ids.push_back(id);
+  });
+  EXPECT_EQ(visited_ids, (std::vector<TestID>{1, 3}));
+
+  const auto result = executor.build_blocked_bitset();
+  EXPECT_EQ(result.matched_count_, 2U);
+  expect_mask(result, {true, false, true, false});
+}
+
+TEST_F(MetadataFilterExecutorTest, IndexedNotFiltersComplementCandidateSet) {
+  auto storage = make_storage({"category"});
+
+  MetadataFilter filter;
+  filter.logic_op = LogicOp::NOT;
+  filter.add_eq("category", std::string("books"));
+
+  MetadataFilterExecutor<TestID> executor(filter, storage.get(), 4);
+  EXPECT_TRUE(executor.has_index_fast_path());
+  // No rows were deleted (live count == universe), so the complement has no holes and stays exact.
+  EXPECT_TRUE(executor.index_fast_path_is_exact());
+  EXPECT_FALSE(executor.index_fast_path_uses_materialized_ids());
+  EXPECT_TRUE(executor.indexed_ids().empty());
+  EXPECT_EQ(executor.indexed_count(), 2U);
+  EXPECT_FALSE(executor.match(0));
+  EXPECT_TRUE(executor.match(1));
+  EXPECT_FALSE(executor.match(2));
+  EXPECT_TRUE(executor.match(3));
+
+  std::vector<TestID> visited_ids;
+  executor.visit_index_fast_path_ids([&visited_ids](TestID id) {
+    visited_ids.push_back(id);
+  });
+  EXPECT_EQ(visited_ids, (std::vector<TestID>{1, 3}));
+
+  const auto result = executor.build_blocked_bitset();
+  EXPECT_EQ(result.matched_count_, 2U);
+  expect_mask(result, {true, false, true, false});
+}
+
+TEST_F(MetadataFilterExecutorTest, IndexedPlansDropDeletedRowsWithoutLiveMask) {
+  auto storage = make_storage({"category"});
+  // Sample rows: 0,2 are "books"; 1 is "games"; 3 is "music". Delete the two
+  // non-"books" rows; remove() also drops their secondary-index entries.
+  ASSERT_TRUE(storage->remove(1));
+  ASSERT_TRUE(storage->remove(3));
+
+  // NOT(category == "books") must return no live rows. The complement over
+  // [0, data_num) still contains the deleted internal IDs, so the plan must be
+  // non-exact and verify record existence rather than emit the holes.
+  MetadataFilter not_filter;
+  not_filter.logic_op = LogicOp::NOT;
+  not_filter.add_eq("category", std::string("books"));
+  MetadataFilterExecutor<TestID> not_executor(not_filter, storage.get(), 4);
+  EXPECT_TRUE(not_executor.has_index_fast_path());
+  EXPECT_FALSE(not_executor.index_fast_path_is_exact());
+  EXPECT_FALSE(not_executor.match(1));
+  EXPECT_FALSE(not_executor.match(3));
+  const auto not_result = not_executor.build_blocked_bitset();
+  EXPECT_EQ(not_result.matched_count_, 0U);
+  expect_mask(not_result, {true, true, true, true});
+
+  // OR over the deleted categories must also drop the removed rows: deletion
+  // purged their index postings, so the indexed union is empty.
+  MetadataFilter or_filter;
+  or_filter.logic_op = LogicOp::OR;
+  or_filter.add_eq("category", std::string("games"));
+  or_filter.add_eq("category", std::string("music"));
+  MetadataFilterExecutor<TestID> or_executor(or_filter, storage.get(), 4);
+  const auto or_result = or_executor.build_blocked_bitset();
+  EXPECT_EQ(or_result.matched_count_, 0U);
+  expect_mask(or_result, {true, true, true, true});
+}
+
+TEST_F(MetadataFilterExecutorTest, IndexedAndWithResidualEvaluatesOnlyCandidateSet) {
+  auto storage = make_storage({"category"});
+
+  MetadataFilter filter;
+  filter.add_eq("category", std::string("books"));
+  filter.conditions.push_back(make_condition("title", FilterOp::CONTAINS, std::string("notes")));
+
+  MetadataFilterExecutor<TestID> executor(filter, storage.get(), 4);
+  EXPECT_TRUE(executor.has_index_fast_path());
+  EXPECT_FALSE(executor.index_fast_path_is_exact());
+  EXPECT_EQ(executor.indexed_ids(), (std::vector<TestID>{0, 2}));
+  EXPECT_FALSE(executor.match(0));
+  EXPECT_TRUE(executor.match(2));
+
+  const auto result = executor.build_blocked_bitset();
+  EXPECT_EQ(result.matched_count_, 1U);
+  expect_mask(result, {true, true, false, true});
+}
+
+TEST_F(MetadataFilterExecutorTest, OrWithUnindexedBranchFallsBackToRawEvaluation) {
+  auto storage = make_storage({"category"});
+
+  MetadataFilter filter;
+  filter.logic_op = LogicOp::OR;
+  filter.add_eq("category", std::string("books"));
+  filter.conditions.push_back(make_condition("title", FilterOp::CONTAINS, std::string("gamma")));
+
+  MetadataFilterExecutor<TestID> executor(filter, storage.get(), 4);
+  EXPECT_FALSE(executor.has_index_fast_path());
+
+  const auto result = executor.build_blocked_bitset();
+  EXPECT_EQ(result.matched_count_, 3U);
+  expect_mask(result, {false, true, false, false});
+}
+
 TEST_F(MetadataFilterExecutorTest, IntegerRangeFiltersUseIndexFastPathAndHandleEdges) {
   auto storage = make_storage({"age"});
 
@@ -322,8 +482,8 @@ TEST_F(MetadataFilterExecutorTest, IntegerRangeFiltersUseIndexFastPathAndHandleE
   MetadataFilterExecutor<TestID> gt_executor(gt_filter, storage.get(), 4);
   EXPECT_EQ(gt_executor.indexed_ids(), (std::vector<TestID>{2, 3}));
 
-  auto gt_max_filter = make_single_condition_filter(
-      "age", FilterOp::GT, std::numeric_limits<int64_t>::max());
+  auto gt_max_filter =
+      make_single_condition_filter("age", FilterOp::GT, std::numeric_limits<int64_t>::max());
   MetadataFilterExecutor<TestID> gt_max_executor(gt_max_filter, storage.get(), 4);
   EXPECT_TRUE(gt_max_executor.has_index_fast_path());
   EXPECT_TRUE(gt_max_executor.indexed_ids().empty());
@@ -337,8 +497,8 @@ TEST_F(MetadataFilterExecutorTest, IntegerRangeFiltersUseIndexFastPathAndHandleE
   MetadataFilterExecutor<TestID> lt_executor(lt_filter, storage.get(), 4);
   EXPECT_EQ(lt_executor.indexed_ids(), (std::vector<TestID>{0, 1}));
 
-  auto lt_min_filter = make_single_condition_filter(
-      "age", FilterOp::LT, std::numeric_limits<int64_t>::min());
+  auto lt_min_filter =
+      make_single_condition_filter("age", FilterOp::LT, std::numeric_limits<int64_t>::min());
   MetadataFilterExecutor<TestID> lt_min_executor(lt_min_filter, storage.get(), 4);
   EXPECT_TRUE(lt_min_executor.has_index_fast_path());
   EXPECT_TRUE(lt_min_executor.indexed_ids().empty());

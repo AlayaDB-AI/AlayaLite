@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-04
+
+### Changed
+- Graph searches keep candidates in a shared `SearchBuffer` and visited nodes in
+  a separate visited set (`DenseVisitedSet` for in-memory graphs,
+  `HashBasedBooleanSet` for RaBitQ and LASER) instead of `LinearPool`, which is
+  deprecated. A candidate whose distance ties an existing entry is now inserted
+  before it, so results can differ when distances tie exactly. 64-bit IDs use
+  bit 63 instead of bit 31 to mark expanded candidates. (#107)
+
+### Fixed
+- `DiskANNIndex::search_pipelined` with PQ no longer races concurrent inserts:
+  growing the PQ code table could free it under in-flight queries. With PQ the
+  call now holds the update lock, so updates from other threads wait until it
+  returns; `search()` and `batch_search()` are not blocked. (#112)
+
 ## [1.0.5] - 2026-12-03
 
 ### Added
@@ -373,7 +389,8 @@ First stable release of AlayaLite. Highlights since the 0.1.x alpha line:
 - RAG components (embedders, chunkers)
 - Basic CI/CD pipeline
 
-[Unreleased]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/AlayaDB-AI/AlayaLite/compare/v1.0.2...v1.0.3

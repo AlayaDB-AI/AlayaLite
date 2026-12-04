@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import unittest
 
+import numpy as np
 from alayalite import Client
 
 
@@ -166,6 +167,65 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(result["id"], ["y"])
         self.assertEqual(result["document"][0], "Document Y v2")
         self.assertEqual(result["metadata"][0]["kind"], "new")
+
+        del recovered
+        del recovered_client
+        gc.collect()
+
+    def test_post_snapshot_upsert_does_not_revive_old_vector(self):
+        # 1. Build the collection. The first insert publishes snapshot S1 that holds the
+        #    original vector of "a". Crash before anything else is written.
+        result = self._run_crashing_child(
+            """
+            coll = client.create_collection("ghost")
+            coll.insert(
+                [
+                    ("a", "A v1", np.array([1.0, 0.0, 0.0], dtype=np.float32), {"g": 1}),
+                    ("b", "B", np.array([0.0, 1.0, 0.0], dtype=np.float32), {"g": 2}),
+                ]
+            )
+            """,
+        )
+        self.assertEqual(result.returncode, 91, msg=result.stdout + result.stderr)
+
+        # 2. Reopen cleanly once. This restores S1 into the active RocksDB directory.
+        first_client = Client(self.temp_dir)
+        first = first_client.get_collection("ghost")
+        self.assertIsNotNone(first)
+        del first
+        del first_client
+        gc.collect()
+
+        # 3. Reopen and upsert a post-snapshot change to "a", then crash before any new
+        #    snapshot is published, so the change lives only in the WAL.
+        result = self._run_crashing_child(
+            """
+            coll = client.get_collection("ghost")
+            coll.upsert([("a", "A v2", np.array([1.0, 0.5, 0.0], dtype=np.float32), {"g": 3})])
+            """,
+        )
+        self.assertEqual(result.returncode, 91, msg=result.stdout + result.stderr)
+
+        # 4. The final reopen must restore the RocksDB from the snapshot before replaying the
+        #    WAL. Otherwise the WAL upsert replays on a store that already reflects the change
+        #    and the original (pre-snapshot) vector of "a" is left behind as a searchable ghost
+        #    with no scalar record.
+        recovered_client = Client(self.temp_dir)
+        recovered = recovered_client.get_collection("ghost")
+        self.assertIsNotNone(recovered)
+
+        by_id = recovered.get_by_id(["a", "b"])
+        self.assertEqual(by_id["id"], ["a", "b"])
+        self.assertEqual(by_id["document"][0], "A v2")
+        self.assertEqual(by_id["metadata"][0]["g"], 3)
+
+        # Searching at the *old* vector of "a" must not resurrect the stale copy: under the bug
+        # it ranks first with an empty item id (its scalar record was deleted).
+        res = recovered.batch_query([np.array([1.0, 0.0, 0.0], dtype=np.float32)], 2)
+        returned_ids = res["id"][0]
+        self.assertNotIn("", returned_ids)
+        self.assertEqual(returned_ids[0], "a")
+        self.assertEqual(res["document"][0][0], "A v2")
 
         del recovered
         del recovered_client

@@ -38,7 +38,11 @@ alaya_cc_target(
   SRCS worker_test.cpp
 )
 
-alaya_add_test(NAME executor_test_coro TARGET coro_test)
+alaya_add_test(
+  NAME executor_test_coro
+  TARGET coro_test
+  LABELS executor
+)
 # search_test bundles several suites; register them separately so ctest can schedule and report them independently. They
 # read data files relative to the build dir, hence the explicit working directory.
 alaya_add_test(
@@ -46,27 +50,65 @@ alaya_add_test(
   TARGET search_test
   FILTER SearchTest.*
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  LABELS executor
 )
 alaya_add_test(
   NAME executor_test_search_hybrid
   TARGET search_test
   FILTER HybridSearchTest.*
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  LABELS executor
 )
 alaya_add_test(
   NAME executor_test_search_rabitq_graph_job
   TARGET search_test
   FILTER RaBitQGraphSearchJobTest.*
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  LABELS executor
 )
 alaya_add_test(
   NAME executor_test_search_rabitq_hybrid
   TARGET search_test
   FILTER RaBitQHybridSearchTest.*
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  LABELS executor
 )
-alaya_add_test(NAME executor_test_update TARGET update_test)
-alaya_add_test(NAME executor_test_mutex TARGET mutex_test)
-alaya_add_test(NAME executor_test_scheduler TARGET scheduler_test)
-alaya_add_test(NAME executor_test_task_queue TARGET task_queue_test)
-alaya_add_test(NAME executor_test_worker TARGET worker_test)
+alaya_add_test(
+  NAME executor_test_search_graph_job_unit
+  TARGET search_test
+  FILTER GraphSearchJobUnitTest.*
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  LABELS executor
+)
+alaya_add_test(
+  NAME executor_test_search_hybrid_job_unit
+  TARGET search_test
+  FILTER GraphHybridSearchJobUnitTest.*
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  LABELS executor
+)
+alaya_add_test(
+  NAME executor_test_update
+  TARGET update_test
+  LABELS executor
+)
+alaya_add_test(
+  NAME executor_test_mutex
+  TARGET mutex_test
+  LABELS executor
+)
+alaya_add_test(
+  NAME executor_test_scheduler
+  TARGET scheduler_test
+  LABELS executor
+)
+alaya_add_test(
+  NAME executor_test_task_queue
+  TARGET task_queue_test
+  LABELS executor
+)
+alaya_add_test(
+  NAME executor_test_worker
+  TARGET worker_test
+  LABELS executor
+)

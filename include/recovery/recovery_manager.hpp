@@ -8,6 +8,7 @@
 #include <fstream>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -156,8 +157,10 @@ class RecoveryManager {
    * @brief Replaces the active RocksDB directory with the checkpoint stored in a snapshot.
    *
    * If RocksDB recovery is not configured or the snapshot does not include a checkpoint, the method
-   * exits without modifying the active directory. Existing active contents are removed before the
-   * checkpoint is copied into place.
+   * exits without modifying the active directory, and an incomplete snapshot throws before anything
+   * is touched. The checkpoint is copied next to the active directory and swapped in only once the
+   * copy is complete, so a failed copy leaves the active directory as it was. Every load restores
+   * before replaying the WAL, so a crash during the swap is repaired by the next load.
    */
   auto restore_active_rocksdb_from_snapshot(const SnapshotManifest &manifest,
                                             const fs::path &snapshot_dir) const -> void {
@@ -170,16 +173,31 @@ class RecoveryManager {
       LOG_WARN("recovery: snapshot rocksdb checkpoint missing at {}", source.string());
       return;
     }
+    require_complete_snapshot(manifest, snapshot_dir);
 
+    auto staging = active_rocksdb_path_;
+    staging += ".restore.tmp";
     fs::create_directories(active_rocksdb_path_.parent_path());
-    std::error_code ec;
-    fs::remove_all(active_rocksdb_path_, ec);
-    ec.clear();
-    copy_directory_recursive(source, active_rocksdb_path_);
+    fs::remove_all(staging);
+    copy_directory_recursive(source, staging);
+    fs::remove_all(active_rocksdb_path_);
+    fs::rename(staging, active_rocksdb_path_);
+    platform::sync_directory(active_rocksdb_path_.parent_path());
     LOG_INFO("recovery: restored rocksdb checkpoint from {}", source.string());
   }
 
  private:
+  static auto require_complete_snapshot(const SnapshotManifest &manifest,
+                                        const fs::path &snapshot_dir) -> void {
+    for (const auto &relative :
+         {manifest.graph_file_, manifest.data_file_, manifest.quant_file_, manifest.rocksdb_dir_}) {
+      if (!relative.empty() && !fs::exists(snapshot_dir / relative)) {
+        throw std::runtime_error("recovery: snapshot " + manifest.snapshot_id_ + " is missing " +
+                                 (snapshot_dir / relative).string());
+      }
+    }
+  }
+
   /**
    * @brief Removes stale snapshot directories after a new snapshot is published.
    *

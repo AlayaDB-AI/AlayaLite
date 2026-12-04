@@ -45,12 +45,36 @@ alaya_cc_target(
   SRCS hybrid_quantization_performance_test.cpp
 )
 
-alaya_add_test(NAME index_test_fusion_graph TARGET fusion_graph_test)
-alaya_add_test(NAME index_test_graph TARGET graph_test)
-alaya_add_test(NAME index_test_hnsw TARGET hnsw_test)
-alaya_add_test(NAME index_test_nndescent TARGET nndescent_test)
-alaya_add_test(NAME index_test_nsg TARGET nsg_test)
-alaya_add_test(NAME index_test_rabitq TARGET rabitq_test)
+alaya_add_test(
+  NAME index_test_fusion_graph
+  TARGET fusion_graph_test
+  LABELS index
+)
+alaya_add_test(
+  NAME index_test_graph
+  TARGET graph_test
+  LABELS index
+)
+alaya_add_test(
+  NAME index_test_hnsw
+  TARGET hnsw_test
+  LABELS index
+)
+alaya_add_test(
+  NAME index_test_nndescent
+  TARGET nndescent_test
+  LABELS index
+)
+alaya_add_test(
+  NAME index_test_nsg
+  TARGET nsg_test
+  LABELS index
+)
+alaya_add_test(
+  NAME index_test_rabitq
+  TARGET rabitq_test
+  LABELS index
+)
 alaya_add_test(
   NAME index_test_rabitq_performance
   TARGET rabitq_performance_test

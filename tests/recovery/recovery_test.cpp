@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,6 +56,19 @@ static auto write_raw_wal_frame(std::ofstream &output,
     output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
   }
   write_pod(output, kWalTrailerMagic);
+}
+
+static auto write_text_file(const fs::path &path, const std::string &content) -> void {
+  fs::create_directories(path.parent_path());
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  output << content;
+}
+
+static auto read_first_line(const fs::path &path) -> std::string {
+  std::ifstream input(path);
+  std::string line;
+  std::getline(input, line);
+  return line;
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +433,152 @@ TEST_F(RecoveryManagerTest, CurrentSnapshotTreatsMalformedManifestAsNoSnapshot) 
   }
 
   EXPECT_FALSE(mgr.current_snapshot().has_value());
+}
+
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotReplacesActiveDirectory) {
+  auto mgr = make_manager();
+  mgr.ensure_layout();
+
+  fs::create_directories(active_rocksdb_);
+  {
+    std::ofstream current(active_rocksdb_ / "CURRENT", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(current.is_open());
+    current << "OLD-MANIFEST\n";
+  }
+  {
+    std::ofstream stale(active_rocksdb_ / "STALE", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(stale.is_open());
+    stale << "old data\n";
+  }
+
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-replace";
+  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
+  fs::create_directories(snapshot_rocksdb);
+  {
+    std::ofstream current(snapshot_rocksdb / "CURRENT", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(current.is_open());
+    current << "NEW-MANIFEST\n";
+  }
+  {
+    std::ofstream fresh(snapshot_rocksdb / "FRESH", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(fresh.is_open());
+    fresh << "new data\n";
+  }
+
+  auto manifest = make_manifest("snapshot-replace", 1);
+  manifest.rocksdb_dir_ = "rocksdb";
+
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+
+  fs::path staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  EXPECT_FALSE(fs::exists(staging_path));
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "STALE"));
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "FRESH"));
+
+  std::ifstream current(active_rocksdb_ / "CURRENT");
+  ASSERT_TRUE(current.is_open());
+  std::string current_value;
+  std::getline(current, current_value);
+  EXPECT_EQ(current_value, "NEW-MANIFEST");
+}
+
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotReplacesLocalWritesEveryLoad) {
+  auto mgr = make_manager();
+  mgr.ensure_layout();
+
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-restore";
+  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
+  write_text_file(snapshot_rocksdb / "CURRENT", "MANIFEST-000001\n");
+  write_text_file(snapshot_rocksdb / "MANIFEST-000001", "manifest contents\n");
+
+  auto manifest = make_manifest("snapshot-restore", 1);
+  manifest.rocksdb_dir_ = "rocksdb";
+
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+  ASSERT_TRUE(fs::exists(active_rocksdb_ / "CURRENT"));
+
+  // Simulate a post-restore local write that diverges from the snapshot.
+  write_text_file(active_rocksdb_ / "LOCK", "reader lock\n");
+
+  // Every load restores from the snapshot, so the divergent local write must not survive.
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "LOCK"));
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "CURRENT"));
+
+  // No idempotency marker is kept and no staging directory remains.
+  EXPECT_FALSE(fs::exists(root_dir_ / "ACTIVE_ROCKSDB_SNAPSHOT"));
+  auto staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  EXPECT_FALSE(fs::exists(staging_path));
+}
+
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotDiscardsLeftoverStaging) {
+  auto mgr = make_manager();
+  mgr.ensure_layout();
+
+  // A valid active directory left by a previous run.
+  write_text_file(active_rocksdb_ / "CURRENT", "OLD-MANIFEST\n");
+  write_text_file(active_rocksdb_ / "STALE", "old data\n");
+
+  // A half-copied staging directory left behind by a crash during an earlier restore.
+  auto staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  write_text_file(staging_path / "CURRENT", "HALF-COPIED\n");
+  write_text_file(staging_path / "PARTIAL", "half copied\n");
+
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-leftover";
+  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
+  write_text_file(snapshot_rocksdb / "CURRENT", "NEW-MANIFEST\n");
+  write_text_file(snapshot_rocksdb / "FRESH", "new data\n");
+
+  auto manifest = make_manifest("snapshot-leftover", 1);
+  manifest.rocksdb_dir_ = "rocksdb";
+
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+
+  // The leftover is discarded and the active directory matches the snapshot.
+  EXPECT_FALSE(fs::exists(staging_path));
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "PARTIAL"));
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "FRESH"));
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "STALE"));
+  EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "NEW-MANIFEST");
+}
+
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotIncompleteAbortsAndKeepsActive) {
+  auto mgr = make_manager();
+  mgr.ensure_layout();
+
+  // A valid active directory that must survive a failed restore untouched.
+  write_text_file(active_rocksdb_ / "CURRENT", "OLD-MANIFEST\n");
+  write_text_file(active_rocksdb_ / "KEEP", "live data\n");
+
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-incomplete";
+  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
+  write_text_file(snapshot_rocksdb / "CURRENT", "NEW-MANIFEST\n");
+
+  auto manifest = make_manifest("snapshot-incomplete", 1);
+  manifest.rocksdb_dir_ = "rocksdb";
+  manifest.graph_file_ = "graph.bin";  // Declared by the manifest but missing from the snapshot.
+
+  EXPECT_THROW(mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir),
+               std::runtime_error);
+
+  // The failed restore must not touch the existing active directory or leave residue.
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "KEEP"));
+  EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "OLD-MANIFEST");
+  auto staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  EXPECT_FALSE(fs::exists(staging_path));
+
+  // Once the snapshot is complete, the next load publishes it cleanly.
+  write_text_file(snapshot_dir / "graph.bin", "graph\n");
+  write_text_file(snapshot_rocksdb / "FRESH", "new data\n");
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "FRESH"));
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "KEEP"));
+  EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "NEW-MANIFEST");
 }
 
 TEST_F(RecoveryManagerTest, OldSnapshotsRemovedAfterPublish) {
