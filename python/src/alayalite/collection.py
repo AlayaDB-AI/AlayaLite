@@ -7,6 +7,7 @@ This module defines the Collection class, which manages documents,
 their embeddings, and the associated vector index.
 """
 
+import copy
 import os
 import shutil
 from typing import List, Optional, Union
@@ -20,6 +21,17 @@ from .common import _assert, _validate_query_vectors, normalize_filter_execution
 from .index import Index
 from .schema import IndexParams, load_schema, save_schema
 from .utils import normalize_vectors_for_cosine_metric
+
+
+def _normalize_item_id(item_id: Optional[Union[str, int]]) -> Optional[str]:
+    """Normalize an external item ID to ``str``.
+
+    ``None`` is preserved so the native layer can auto-assign an ID, matching the
+    behavior of an empty ID. Every other value (including integers) is converted
+    to its string form, so ``fit`` and the incremental ``insert``/``upsert`` paths
+    treat an integer ID and its string form as the same record.
+    """
+    return None if item_id is None else str(item_id)
 
 
 def _default_rocksdb_path(collection_name: str, base_dir: Optional[str] = None) -> str:
@@ -239,6 +251,8 @@ class Collection:
         """
         Inserts multiple documents and their embeddings into the collection.
 
+        The first batch builds the index through fit().
+
         Args:
             items: List of tuples (item_id, document, embedding, metadata)
         """
@@ -246,54 +260,93 @@ class Collection:
             return
 
         if self.__index_py is None:
-            # First insert - initialize index with batch fit
-            _, _, first_embedding, _ = items[0]
-            dt = valid_dtype(np.asarray(first_embedding).dtype)
-            self.__index_params.data_type = dt
+            item_ids, documents, embeddings, metadata_list = zip(*items)
+            dtype = valid_dtype(np.asarray(embeddings[0]).dtype)
+            self.fit(
+                np.asarray(embeddings, dtype=dtype),
+                item_ids=list(item_ids),
+                documents=list(documents),
+                metadata_list=list(metadata_list),
+            )
+            return
 
-            self.__index_params.fill_none_values()
+        cpp_index = self._get_cpp_index()
+        for item_id, document, embedding, metadata in items:
+            vec = np.array(embedding, dtype=self.__index_py.get_dtype())
+            vec = normalize_vectors_for_cosine_metric(vec, self.__index_params.metric)
+            cpp_index.insert(vec, 100, _normalize_item_id(item_id), document, metadata or {})
 
-            # Collection always requires scalar data storage
-            self.__index_params.has_scalar_data = True
+    def fit(
+        self,
+        vectors: np.ndarray,
+        *,
+        item_ids: Optional[List[Union[str, int]]] = None,
+        documents: Optional[List[str]] = None,
+        metadata_list: Optional[List[dict]] = None,
+        ef_construction: int = 400,
+        num_threads: Optional[int] = None,
+    ) -> None:
+        """
+        Builds an empty collection from columnar data in one pass.
 
-            index = Index(self.__name, self.__index_params)
+        Unlike insert(), this takes the vectors as one matrix and the other fields
+        as parallel lists, so a large dataset never becomes a list of tuples.
+        The collection's data type follows ``vectors``. Item IDs are stored as
+        strings, as insert() and upsert() do, and default to the row numbers.
+        If the build fails the collection stays empty and fit() can be retried.
 
-            # Prepare batch data
-            vectors = np.array([item[2] for item in items], dtype=dt)
-            item_ids = [item[0] for item in items]
-            documents = [item[1] for item in items]
-            metadata_list = [item[3] for item in items]
+        Args:
+            vectors: 2D vector matrix, one row per item.
+            item_ids: External IDs. Defaults to the row numbers.
+            documents: Document strings. Defaults to empty strings.
+            metadata_list: Metadata dicts. Defaults to empty dicts.
+            ef_construction: Candidate list size while building the graph.
+            num_threads: Build threads. Defaults to ``index_params.build_threads``, then 1.
 
-            # Fit with scalar data
-            build_threads = self.__index_params.build_threads
-            if build_threads is None:
-                build_threads = 1
-            else:
-                _assert(build_threads > 0, "index_params.build_threads must be greater than 0")
+        Raises:
+            RuntimeError: If the collection already holds data; use insert() or upsert().
+        """
+        if self.__index_py is not None:
+            raise RuntimeError("Collection already holds data; use insert() or upsert() to add more")
+
+        vectors = np.asarray(vectors)
+        _assert(vectors.ndim == 2, "vectors must be a 2D array")
+        rows = len(vectors)
+        if rows == 0:
+            return
+
+        item_ids = [str(i) for i in range(rows)] if item_ids is None else [_normalize_item_id(i) for i in item_ids]
+        documents = [""] * rows if documents is None else ["" if doc is None else str(doc) for doc in documents]
+        metadata_list = [{} for _ in range(rows)] if metadata_list is None else [dict(m or {}) for m in metadata_list]
+        for name, column in (("item_ids", item_ids), ("documents", documents), ("metadata_list", metadata_list)):
+            _assert(len(column) == rows, f"{name} has {len(column)} entries for {rows} vectors")
+        if num_threads is None:
+            num_threads = self.__index_params.build_threads or 1
+        _assert(num_threads > 0, "num_threads must be greater than 0")
+
+        # Build on a copy of the parameters and publish them only with a fitted index.
+        params = copy.deepcopy(self.__index_params)
+        params.data_type = valid_dtype(vectors.dtype)
+        params.fill_none_values()
+        params.has_scalar_data = True
+        index = Index(self.__name, params)
+        try:
             index.fit(
                 vectors,
-                ef_construction=400,
-                num_threads=build_threads,
+                ef_construction=ef_construction,
+                num_threads=num_threads,
                 item_ids=item_ids,
                 documents=documents,
                 metadata_list=metadata_list,
             )
-            self.__index_py = index
-            self.__cpp_index = self.__index_py.get_cpp_index()
-            self._maybe_persist_schema_for_recovery()
-        else:
-            # Incremental insert with scalar data
-            cpp_index = self._get_cpp_index()
-            for item_id, document, embedding, metadata in items:
-                vec = np.array(embedding, dtype=self.__index_py.get_dtype())
-                vec = normalize_vectors_for_cosine_metric(vec, self.__index_params.metric)
-                cpp_index.insert(
-                    vec,
-                    100,  # ef
-                    item_id,
-                    document,
-                    metadata or {},
-                )
+        except Exception:
+            index.close()
+            raise
+
+        self.__index_params = params
+        self.__index_py = index
+        self.__cpp_index = index.get_cpp_index()
+        self._maybe_persist_schema_for_recovery()
 
     def upsert(self, items: List[tuple]):
         """
@@ -313,7 +366,7 @@ class Collection:
             cpp_index.upsert(
                 vec,
                 100,  # ef
-                item_id,
+                _normalize_item_id(item_id),
                 document,
                 metadata or {},
             )
@@ -561,13 +614,12 @@ class Collection:
         """
         Explicitly close and release RocksDB resources.
         """
-        cpp_index = self.__cpp_index
-        if cpp_index is None and self.__index_py is not None:
-            cpp_index = self.__index_py.get_cpp_index()
-        if cpp_index is not None:
-            cpp_index.close_db()
-            self.__cpp_index = None
-        self.__index_py = None
+        if self.__index_py is not None:
+            self.__index_py.close()
+            self.__index_py = None
+        elif self.__cpp_index is not None:
+            self.__cpp_index.close_db()
+        self.__cpp_index = None
 
     def __del__(self):
         """
