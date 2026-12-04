@@ -11,6 +11,7 @@
 #ifdef _WIN32
 
   #include <algorithm>
+  #include <chrono>
   #include <cstdint>
   #include <cstring>
   #include <filesystem>
@@ -102,8 +103,12 @@ TEST_F(IOCPFileReaderTest, PollEventsReturnsCompletedIdsWithoutBlocking) {
 
   ASSERT_EQ(reader.submit_reqs(reads, reader.get_ctx()), 2);
 
+  // poll_events() never blocks, so keep polling until both reads complete. Bound the wait by time,
+  // not by a poll count: on an idle core yield() returns at once, and a fixed number of polls can
+  // run out before a worker has woken up and finished the second read.
   std::vector<AlignedReadEvent> events;
-  for (int attempts = 0; attempts < 1000 && events.size() < reads.size(); ++attempts) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (events.size() < reads.size() && std::chrono::steady_clock::now() < deadline) {
     std::vector<AlignedReadEvent> polled;
     const int count = reader.poll_events(reader.get_ctx(), 2, polled);
     ASSERT_GE(count, 0);
