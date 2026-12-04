@@ -11,22 +11,21 @@
 
 namespace alaya::search {
 
-/**
- * Candidate IDs reserve bit 31 as an in-buffer checked marker.
- * Callers must ensure that the marker bit is not part of a valid ID.
- */
-inline constexpr uint32_t kCheckedIdMask = uint32_t{1} << 31;
-
 template <typename IDType>
-concept CheckedId = std::integral<IDType> &&
-                    (std::numeric_limits<std::make_unsigned_t<IDType>>::digits >= 32);
+concept CheckedId =
+    std::integral<IDType> && (std::numeric_limits<std::make_unsigned_t<IDType>>::digits >= 32);
 
 template <CheckedId IDType>
 using UnsignedId = std::make_unsigned_t<IDType>;
 
+/**
+ * Candidate IDs reserve the top bit of their unsigned type as an in-buffer
+ * checked marker: bit 31 for 32-bit IDs, bit 63 for 64-bit IDs. Valid IDs must
+ * stay below that bit.
+ */
 template <CheckedId IDType>
 [[nodiscard]] constexpr auto checked_mask() noexcept -> UnsignedId<IDType> {
-  return UnsignedId<IDType>{1} << 31;
+  return UnsignedId<IDType>{1} << (std::numeric_limits<UnsignedId<IDType>>::digits - 1);
 }
 
 template <CheckedId IDType>

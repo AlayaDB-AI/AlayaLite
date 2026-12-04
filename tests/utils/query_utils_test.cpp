@@ -216,6 +216,13 @@ TEST(CheckedIdTest, Supports32BitAnd64BitIds) {
   EXPECT_TRUE(search::is_checked(id64));
   EXPECT_EQ(search::checked_id(id64), (uint64_t{1} << 40) | 42U);
 
+  // A 64-bit ID may use bit 31; the marker must not collide with it.
+  uint64_t high_id64 = (uint64_t{1} << 31) | 42U;
+  EXPECT_FALSE(search::is_checked(high_id64));
+  search::set_checked(high_id64);
+  EXPECT_TRUE(search::is_checked(high_id64));
+  EXPECT_EQ(search::checked_id(high_id64), (uint64_t{1} << 31) | 42U);
+
   int32_t signed_id = 42;
   search::set_checked(signed_id);
   EXPECT_TRUE(search::is_checked(signed_id));
