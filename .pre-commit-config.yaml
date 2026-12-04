@@ -5,7 +5,7 @@ repos:
 #                            PYTHON FORMAT HOOK
 #===========================================================================
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.12.2
+  rev: v0.17.6
   hooks:
   - id: ruff-format
     exclude: ^python/tests/client/_dispatch_matrix_params\.py$
@@ -17,7 +17,7 @@ repos:
 #                            PYTHON LINT HOOK
 #===========================================================================
 - repo: https://github.com/PyCQA/pylint
-  rev: v4.0.4
+  rev: v4.1.5
   hooks:
   - id: pylint
     args:

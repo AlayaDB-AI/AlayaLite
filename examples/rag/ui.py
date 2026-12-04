@@ -188,8 +188,7 @@ def main_interface():
 
                 # Update session history
                 st.session_state.chat_history.append((prompt, full_resp, retrieved_docs))
-            # pylint: disable=broad-exception-caught
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught
                 answer_placeholder.error(f"Handling failures: {str(e)}")
                 st.session_state.chat_history.append((prompt, f"⚠️ Error: {str(e)}", ""))
 

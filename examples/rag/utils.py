@@ -49,8 +49,7 @@ def splitter(text: str, chunksize: int = 256, overlap: int = 25) -> List[str]:
                 if chunks[i].endswith(sep):
                     chunks[i] = chunks[i][:-1].strip()
         return chunks
-    # pylint: disable=broad-exception-caught
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         print(f"Error during splitting: {e}")
         traceback.print_exc()
         return [text]
@@ -79,8 +78,7 @@ def embedder(texts: List[str], path: str) -> List[List[float]]:
 
         print(repr(texts))
         return embedder_instance.encode(texts)
-    # pylint: disable=broad-exception-caught
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         print(f"Error during embedding: {e}")
         traceback.print_exc()
         return []

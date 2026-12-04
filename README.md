@@ -77,10 +77,12 @@ documents, and metadata filters.
 
 ```python
 collection = client.create_collection("docs", indexed_fields=["category"])
-collection.insert([
-    ("doc-1", "Vector database overview", vectors[0], {"category": "database"}),
-    ("doc-2", "Cooking notes", vectors[1], {"category": "life"}),
-])
+collection.insert(
+    [
+        ("doc-1", "Vector database overview", vectors[0], {"category": "database"}),
+        ("doc-2", "Cooking notes", vectors[1], {"category": "life"}),
+    ]
+)
 
 result = collection.hybrid_query(
     vectors=[vectors[0]],
@@ -135,8 +137,7 @@ shutil.rmtree(output_dir, ignore_errors=True)
 
 # Synthetic GMM clusters so ANN has structure to find; uniform-random vectors
 # in 768-D would collapse recall (high-D distance concentration).
-pts, _ = make_blobs(n_samples=10_100, n_features=768, centers=64,
-                    cluster_std=0.35, random_state=42)
+pts, _ = make_blobs(n_samples=10_100, n_features=768, centers=64, cluster_std=0.35, random_state=42)
 vectors = pts[:10_000].astype(np.float32)
 queries = pts[10_000:].astype(np.float32)
 gt = calc_gt(vectors, queries, 10)
@@ -152,13 +153,13 @@ idx = Index.fit(
 )
 idx.set_params(ef_search=200, num_threads=1, beam_width=16)
 
-idx.batch_search(queries, 10)                       # warmup
+idx.batch_search(queries, 10)  # warmup
 t0 = time.perf_counter()
 ids = idx.batch_search(queries, 10)
 elapsed = time.perf_counter() - t0
 
 print(f"Recall@10: {calc_recall(ids, gt):.3f}")
-print(f"QPS:       {len(queries) / elapsed:.1f}  ({len(queries)} queries in {elapsed*1000:.1f} ms)")
+print(f"QPS:       {len(queries) / elapsed:.1f}  ({len(queries)} queries in {elapsed * 1000:.1f} ms)")
 
 # Reopen later without rebuilding:
 # idx = Index.from_prefix("/tmp/alaya_laser/demo", dram_budget_gb=2.0)
