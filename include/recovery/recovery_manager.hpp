@@ -167,10 +167,6 @@ class RecoveryManager {
       return;
     }
 
-    if (active_rocksdb_matches_snapshot(manifest)) {
-      return;
-    }
-
     auto source = manifest.rocksdb_path(snapshot_dir);
     if (source.empty() || !fs::exists(source)) {
       LOG_WARN("recovery: snapshot rocksdb checkpoint missing at {}", source.string());
@@ -189,15 +185,10 @@ class RecoveryManager {
     ec.clear();
     copy_directory_recursive(source, staging_path);
     publish_staged_rocksdb_restore(staging_path);
-    write_text_atomically(restored_rocksdb_marker_path(), manifest.snapshot_id_ + "\n");
     LOG_INFO("recovery: restored rocksdb checkpoint from {}", source.string());
   }
 
  private:
-  [[nodiscard]] auto restored_rocksdb_marker_path() const -> fs::path {
-    return root_dir_ / "ACTIVE_ROCKSDB_SNAPSHOT";
-  }
-
   [[nodiscard]] auto restore_staging_path() const -> fs::path {
     auto staging_path = active_rocksdb_path_;
     staging_path += ".restore.tmp";
@@ -208,16 +199,6 @@ class RecoveryManager {
     auto backup_path = active_rocksdb_path_;
     backup_path += ".restore.bak";
     return backup_path;
-  }
-
-  [[nodiscard]] auto active_rocksdb_matches_snapshot(const SnapshotManifest &manifest) const
-      -> bool {
-    if (!fs::is_directory(active_rocksdb_path_) || !fs::exists(active_rocksdb_path_ / "CURRENT")) {
-      return false;
-    }
-
-    auto marker = read_text(restored_rocksdb_marker_path());
-    return marker.has_value() && trim(marker.value()) == manifest.snapshot_id_;
   }
 
   auto publish_staged_rocksdb_restore(const fs::path &staging_path) const -> void {

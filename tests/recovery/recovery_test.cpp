@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,6 +56,12 @@ static auto write_raw_wal_frame(std::ofstream &output,
     output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
   }
   write_pod(output, kWalTrailerMagic);
+}
+
+static auto write_text_file(const fs::path &path, const std::string &content) -> void {
+  fs::create_directories(path.parent_path());
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  output << content;
 }
 
 // ---------------------------------------------------------------------------
@@ -421,52 +428,6 @@ TEST_F(RecoveryManagerTest, CurrentSnapshotTreatsMalformedManifestAsNoSnapshot) 
   EXPECT_FALSE(mgr.current_snapshot().has_value());
 }
 
-TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotIsIdempotentForSameSnapshot) {
-  auto mgr = make_manager();
-  mgr.ensure_layout();
-
-  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-restore";
-  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
-  fs::create_directories(snapshot_rocksdb);
-
-  {
-    std::ofstream current(snapshot_rocksdb / "CURRENT", std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(current.is_open());
-    current << "MANIFEST-000001\n";
-  }
-  {
-    std::ofstream manifest_file(snapshot_rocksdb / "MANIFEST-000001",
-                                std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(manifest_file.is_open());
-    manifest_file << "manifest contents\n";
-  }
-
-  auto manifest = make_manifest("snapshot-restore", 1);
-  manifest.rocksdb_dir_ = "rocksdb";
-
-  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
-  ASSERT_TRUE(fs::exists(active_rocksdb_ / "CURRENT"));
-
-  {
-    std::ofstream lock_file(active_rocksdb_ / "LOCK", std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(lock_file.is_open());
-    lock_file << "reader lock\n";
-  }
-
-  auto staging_path = active_rocksdb_;
-  staging_path += ".restore.tmp";
-  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
-
-  EXPECT_TRUE(fs::exists(active_rocksdb_ / "LOCK"));
-  EXPECT_FALSE(fs::exists(staging_path));
-
-  std::ifstream marker(root_dir_ / "ACTIVE_ROCKSDB_SNAPSHOT");
-  ASSERT_TRUE(marker.is_open());
-  std::string marker_value;
-  std::getline(marker, marker_value);
-  EXPECT_EQ(marker_value, "snapshot-restore");
-}
-
 TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotPublishesViaBackupAndCleansIt) {
   auto mgr = make_manager();
   mgr.ensure_layout();
@@ -513,6 +474,40 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotPublishesViaBackupAndCleansIt)
   std::string current_value;
   std::getline(current, current_value);
   EXPECT_EQ(current_value, "NEW-MANIFEST");
+}
+
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotReplacesLocalWritesEveryLoad) {
+  auto mgr = make_manager();
+  mgr.ensure_layout();
+
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-restore";
+  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
+  write_text_file(snapshot_rocksdb / "CURRENT", "MANIFEST-000001\n");
+  write_text_file(snapshot_rocksdb / "MANIFEST-000001", "manifest contents\n");
+
+  auto manifest = make_manifest("snapshot-restore", 1);
+  manifest.rocksdb_dir_ = "rocksdb";
+
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+  ASSERT_TRUE(fs::exists(active_rocksdb_ / "CURRENT"));
+
+  // Simulate a post-restore local write that diverges from the snapshot.
+  write_text_file(active_rocksdb_ / "LOCK", "reader lock\n");
+
+  // Every load restores from the snapshot, so the divergent local write must not survive.
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "LOCK"));
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "CURRENT"));
+
+  // No idempotency marker is kept and no staging/backup residue remains.
+  EXPECT_FALSE(fs::exists(root_dir_ / "ACTIVE_ROCKSDB_SNAPSHOT"));
+  auto staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  auto backup_path = active_rocksdb_;
+  backup_path += ".restore.bak";
+  EXPECT_FALSE(fs::exists(staging_path));
+  EXPECT_FALSE(fs::exists(backup_path));
 }
 
 TEST_F(RecoveryManagerTest, OldSnapshotsRemovedAfterPublish) {
