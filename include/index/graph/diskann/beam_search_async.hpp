@@ -252,11 +252,15 @@ inline auto disk_greedy_search_async(const SearchContext &ctx,
 ///
 /// PQ-lock note: callers do NOT hold pq_mutex_ across this coroutine (a
 /// shared_mutex may not be released on a different thread than took it).
-/// That is safe by protocol: concurrent PQ code writers (encode_pq_slot(),
-/// allocate_and_encode_chunk()) only write codes of slots that are still dark
-/// (allocated, not yet published), and the search's
+/// Writes of individual codes are safe by protocol: concurrent PQ code
+/// writers (encode_pq_slot(), allocate_and_encode_chunk()) only write codes of
+/// slots that are still dark (allocated, not yet published), and the search's
 /// tombstone snapshot — taken before the search — masks every such slot, so
-/// pq_distance is never called on an entry being written.
+/// pq_distance is never called on an entry being written. Growing the code
+/// table is not: it moves the table and frees the old one. Callers must keep
+/// it from growing while the coroutine runs. The update searches run between
+/// the chunk-level code stores of their own batch, and search_pipelined holds
+/// update_serial_mutex_.
 inline auto pq_beam_search_async(const SearchContext &ctx,
                                  const float *query,
                                  uint32_t top_k,

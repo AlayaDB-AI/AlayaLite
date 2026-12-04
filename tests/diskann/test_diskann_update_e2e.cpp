@@ -625,6 +625,87 @@ TEST_F(UpdateE2ETest, PipelinedSearchMatchesBatchSearch) {
   EXPECT_GE(pipe_recall, 0.60);
 }
 
+// search_pipelined reads PQ codes from coroutines that cannot hold pq_mutex_,
+// while inserts grow the code table, which moves it. Run both at once: every
+// returned label must be one the index has seen, and under TSan an overlap
+// shows up as a race on the code table.
+TEST_F(UpdateE2ETest, PipelinedPQSearchRunsAlongsideBatchInsert) {
+  if (!alaya::UringReactor::is_available()) {
+    GTEST_SKIP() << "io_uring not available on this kernel";
+  }
+  DiskANNLoadParams load_params;
+  load_params.update_io = alaya::diskann::DiskANNUpdateIO::kUring;
+  build_and_load(/*n=*/600, /*dim=*/32, /*r=*/32, load_params, /*pq_n_chunks=*/8);
+  ASSERT_TRUE(idx_->has_pq());
+
+  // 1,200 inserts take the code table from 600 to 1,800 rows, so it grows at
+  // least once while searches are running.
+  constexpr uint32_t kRounds = 24;
+  constexpr uint32_t kPerRound = 50;
+  constexpr uint32_t kDim = 32;
+  const auto extra = make_vectors(kRounds * kPerRound, kDim, /*seed=*/515);
+  const uint64_t first_extra_label = next_label_;
+  const uint64_t label_end = first_extra_label + kRounds * kPerRound;
+
+  constexpr uint32_t kNq = 32;
+  constexpr uint32_t kK = 5;
+  const auto queries = make_vectors(kNq, kDim, /*seed=*/9);
+  const DiskANNSearchParams sp{/*L=*/48,
+                               /*use_pq=*/true,
+                               /*rerank=*/false,
+                               /*rerank_count=*/0,
+                               /*deterministic=*/false};
+
+  std::atomic<bool> inserting{true};
+  std::atomic<uint32_t> searches{0};
+  std::atomic<uint32_t> bad_labels{0};
+  std::atomic<bool> search_failed{false};
+  std::thread reader([&] {
+    std::vector<uint64_t> out_l(kNq * kK);
+    std::vector<float> out_d(kNq * kK);
+    try {
+      do {
+        idx_->search_pipelined(queries.data(),
+                               kNq,
+                               kK,
+                               out_l.data(),
+                               out_d.data(),
+                               /*num_threads=*/2,
+                               /*pipeline=*/8,
+                               sp);
+        for (const uint64_t label : out_l) {
+          if (label != DiskANNIndex::kNoLabel && (label < 1000 || label >= label_end)) {
+            bad_labels.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        searches.fetch_add(1, std::memory_order_relaxed);
+        // With PQ, search_pipelined holds the update lock; let the inserts in.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      } while (inserting.load(std::memory_order_acquire));
+    } catch (...) {
+      search_failed.store(true, std::memory_order_relaxed);
+    }
+  });
+
+  for (uint32_t round = 0; round < kRounds; ++round) {
+    std::vector<uint64_t> labels(kPerRound);
+    for (uint32_t i = 0; i < kPerRound; ++i) {
+      labels[i] = first_extra_label + static_cast<uint64_t>(round) * kPerRound + i;
+    }
+    idx_->batch_insert(extra.data() + static_cast<uint64_t>(round) * kPerRound * kDim,
+                       labels.data(),
+                       kPerRound,
+                       /*batch_size=*/8);
+  }
+  inserting.store(false, std::memory_order_release);
+  reader.join();
+
+  EXPECT_FALSE(search_failed.load());
+  EXPECT_GT(searches.load(), 0U);
+  EXPECT_EQ(bad_labels.load(), 0U);
+  EXPECT_EQ(idx_->live_count(), 600U + kRounds * kPerRound);
+}
+
 // 7.2 -----------------------------------------------------------------------
 TEST_F(UpdateE2ETest, DeleteHidesVectorsAndPreservesRecall) {
   build_and_load(500, 32, 32, {});
