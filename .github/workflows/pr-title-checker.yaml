@@ -10,9 +10,15 @@ name       : PR Title Checker
 # its value is not whitelisted. See CONTRIBUTING.md for recommended scope
 # names and conventions. Keep the type list in sync with
 # .pre-commit-config.yaml.
+#
+# Runs on pull_request, not pull_request_target: since 2026-12-02 GitHub blocks
+# pull_request_target in public repositories unless an Actions event policy
+# allows it, and every run ended in startup_failure without creating a job.
+# The check only reads the PR title, so the read-only token that
+# pull_request gives fork PRs is enough.
 
 on         :
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, edited, synchronize]
 
 permissions:
