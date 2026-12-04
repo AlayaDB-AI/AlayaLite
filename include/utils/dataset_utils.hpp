@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>  // NOLINT(build/c++17)
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -66,39 +65,20 @@ struct DatasetConfig {
  * @brief Resolve the dataset root for tests and local runs.
  *
  * Priority:
- *   1. `ALAYALITE_DATA_DIR`
- *   2. nearest `data/` found by walking upward from the current directory
- *   3. `cwd/data`
+ *   1. `ALAYALITE_DATA_DIR`, when set.
+ *   2. `<cwd>/../data`, i.e. `data/` next to the working directory's parent.
+ *
+ * Tests run from their build directory `<build>/tests/<dir>`, so this resolves
+ * to `<build>/tests/data`, the in-build-tree location the build populates (or
+ * symlinks to a cached download). The lookup is a single fixed step and never
+ * walks up into ancestor directories outside the build tree.
  */
 inline auto resolve_data_dir() -> std::filesystem::path {
   if (const char *env = std::getenv("ALAYALITE_DATA_DIR"); env != nullptr && *env != '\0') {
     return env;
   }
 
-  auto current = std::filesystem::current_path();
-  std::optional<std::filesystem::path> nearest_existing_data_dir;
-  while (true) {
-    auto candidate = current / "data";
-    if (!nearest_existing_data_dir.has_value() && std::filesystem::exists(candidate)) {
-      nearest_existing_data_dir = candidate;
-    }
-
-    if (std::filesystem::exists(current / ".git") && std::filesystem::exists(candidate)) {
-      return candidate;
-    }
-
-    auto parent = current.parent_path();
-    if (parent == current) {
-      break;
-    }
-    current = parent;
-  }
-
-  if (nearest_existing_data_dir.has_value()) {
-    return *nearest_existing_data_dir;
-  }
-
-  return std::filesystem::current_path() / "data";
+  return std::filesystem::current_path().parent_path() / "data";
 }
 
 /**

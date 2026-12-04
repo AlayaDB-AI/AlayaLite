@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "utils/dataset_utils.hpp"
@@ -17,6 +21,24 @@ namespace alaya {
 namespace fs = std::filesystem;
 
 namespace {
+
+// Create a fresh, process-unique temporary directory. A fixed name under
+// temp_directory_path() would collide when several CI runners share /tmp on
+// the same host, so each call derives a unique name and creates it atomically.
+auto make_unique_temp_dir(std::string_view prefix) -> fs::path {
+  static std::atomic<uint64_t> counter{0};
+  std::random_device rng;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    auto name = std::string(prefix) + "_" + std::to_string(rng()) + "_" +
+                std::to_string(counter.fetch_add(1));
+    auto candidate = fs::temp_directory_path() / name;
+    std::error_code ec;
+    if (fs::create_directory(candidate, ec)) {
+      return candidate;
+    }
+  }
+  throw std::runtime_error("failed to create a unique temporary directory");
+}
 
 template <typename T>
 void write_raw(std::ofstream &out, const T &value) {
@@ -65,13 +87,14 @@ void write_local_dataset_files(const DatasetConfig &config) {
 class DatasetTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    data_dir_ = fs::current_path().parent_path() / "data";
-    temp_dir_ = fs::temp_directory_path() / "alayalite_dataset_utils_test";
-    fs::remove_all(temp_dir_);
-    fs::create_directories(temp_dir_);
+    data_dir_ = resolve_data_dir();
+    temp_dir_ = make_unique_temp_dir("alayalite_dataset_utils_test");
   }
 
-  void TearDown() override { fs::remove_all(temp_dir_); }
+  void TearDown() override {
+    std::error_code ec;
+    fs::remove_all(temp_dir_, ec);
+  }
 
   fs::path data_dir_;
   fs::path temp_dir_;

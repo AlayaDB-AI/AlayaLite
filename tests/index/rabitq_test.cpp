@@ -4,11 +4,15 @@
 
 #include <fmt/core.h>
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <random>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <vector>
 
 #include "executor/jobs/graph_search_job.hpp"
@@ -19,26 +23,53 @@
 #include "utils/log.hpp"
 
 namespace alaya {
+namespace {
+
+// Create a fresh, process-unique temporary directory so the generated .qg file
+// never lands in the shared dataset directory (and CI runners never collide).
+auto make_unique_temp_dir(const std::string &prefix) -> std::filesystem::path {
+  static std::atomic<uint64_t> counter{0};
+  std::random_device rng;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    auto name = prefix + "_" + std::to_string(rng()) + "_" + std::to_string(counter.fetch_add(1));
+    auto candidate = std::filesystem::temp_directory_path() / name;
+    std::error_code ec;
+    if (std::filesystem::create_directory(candidate, ec)) {
+      return candidate;
+    }
+  }
+  throw std::runtime_error("failed to create a unique temporary directory");
+}
+
+}  // namespace
+
 class RaBitQSiftSmallTest : public ::testing::Test {
  protected:
   void SetUp() override {
     config_ = sift_tiny(resolve_data_dir());
     ds_ = load_dataset(config_);
+    // Write the generated QG under a private temp dir, not the dataset dir.
+    temp_dir_ = make_unique_temp_dir("alayalite_rabitq_test");
+    index_file_ = temp_dir_ / fmt::format("{}_rabitq.qg", config_.name_);
   }
 
-  void TearDown() override {}
+  void TearDown() override {
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir_, ec);
+  }
 
   DatasetConfig config_;
   Dataset ds_;
+  std::filesystem::path temp_dir_;
+  std::filesystem::path index_file_;
 };
 
 using IDType = uint32_t;
 TEST_F(RaBitQSiftSmallTest, SiftSmallQGTest) {  // for code coverage
   LOG_INFO("Building QG...");
-  std::filesystem::path index_file = config_.dir_ / fmt::format("{}_rabitq.qg", config_.name_);
-  std::string_view path = index_file.native();
+  std::string_view path = index_file_.native();
 
-  if (!std::filesystem::exists(index_file)) {
+  if (!std::filesystem::exists(index_file_)) {
     std::shared_ptr<alaya::RaBitQSpace<>> space =
         std::make_shared<alaya::RaBitQSpace<>>(ds_.data_num_, ds_.dim_, MetricType::L2);
     space->fit(ds_.data_.data(), ds_.data_num_);
@@ -78,10 +109,9 @@ TEST_F(RaBitQSiftSmallTest, SiftSmallQGTest) {  // for code coverage
 }
 
 TEST_F(RaBitQSiftSmallTest, InvalidParameterTest) {
-  std::filesystem::path index_file = config_.dir_ / fmt::format("{}_rabitq.qg", config_.name_);
-  std::string_view path = index_file.native();
+  std::string_view path = index_file_.native();
 
-  if (!std::filesystem::exists(index_file)) {
+  if (!std::filesystem::exists(index_file_)) {
     std::shared_ptr<alaya::RaBitQSpace<>> space =
         std::make_shared<alaya::RaBitQSpace<>>(ds_.data_num_, ds_.dim_, MetricType::L2);
     space->fit(ds_.data_.data(), ds_.data_num_);
