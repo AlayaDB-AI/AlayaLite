@@ -532,16 +532,31 @@ class MetadataFilterExecutor {
     if (!child_plan.has_value() || !child_plan->exact_) {
       return std::nullopt;
     }
+    // The complement is taken over the whole ID universe [0, data_num_), which also contains
+    // internal IDs whose records were deleted. restrict_to_live_ids drops those holes only when a
+    // live mask is available; otherwise it is a no-op. The plan may be marked exact -- letting
+    // match() and build_blocked_bitset() skip the per-candidate record read -- only when the
+    // survivors are proven live: either a live mask covers the universe, or there are no deleted
+    // rows at all (the live record count equals the universe size, so IDs are a dense [0,
+    // data_num_) with no holes). Otherwise mark it non-exact so those paths read the record and
+    // drop deleted rows from the complement.
+    const bool complement_is_exact = live_mask_ != nullptr || record_store_->size() == data_num_;
     if (child_plan->allow_ids_.has_value()) {
       auto [allow_ids, matched_count] =
           ScalarIdSetAlgebra<IDType>::complement(*child_plan->allow_ids_, data_num_);
       restrict_to_live_ids(allow_ids, matched_count);
-      return IndexedFilterPlan{std::vector<IDType>{}, std::move(allow_ids), matched_count, true};
+      return IndexedFilterPlan{std::vector<IDType>{},
+                               std::move(allow_ids),
+                               matched_count,
+                               complement_is_exact};
     }
     auto [allow_ids, matched_count] =
         ScalarIdSetAlgebra<IDType>::complement(child_plan->ids_, data_num_);
     restrict_to_live_ids(allow_ids, matched_count);
-    return IndexedFilterPlan{std::vector<IDType>{}, std::move(allow_ids), matched_count, true};
+    return IndexedFilterPlan{std::vector<IDType>{},
+                             std::move(allow_ids),
+                             matched_count,
+                             complement_is_exact};
   }
 
   [[nodiscard]] auto build_index_plan(const MetadataFilter &filter) const
