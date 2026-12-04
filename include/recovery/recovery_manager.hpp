@@ -157,9 +157,10 @@ class RecoveryManager {
    * @brief Replaces the active RocksDB directory with the checkpoint stored in a snapshot.
    *
    * If RocksDB recovery is not configured or the snapshot does not include a checkpoint, the method
-   * exits without modifying the active directory. The checkpoint is copied to a staging directory,
-   * then published through a backup rename so a failed publish can keep or restore a valid active
-   * directory.
+   * exits without modifying the active directory, and an incomplete snapshot throws before anything
+   * is touched. The checkpoint is copied next to the active directory and swapped in only once the
+   * copy is complete, so a failed copy leaves the active directory as it was. Every load restores
+   * before replaying the WAL, so a crash during the swap is repaired by the next load.
    */
   auto restore_active_rocksdb_from_snapshot(const SnapshotManifest &manifest,
                                             const fs::path &snapshot_dir) const -> void {
@@ -172,108 +173,29 @@ class RecoveryManager {
       LOG_WARN("recovery: snapshot rocksdb checkpoint missing at {}", source.string());
       return;
     }
-    validate_snapshot_complete(manifest, snapshot_dir);
+    require_complete_snapshot(manifest, snapshot_dir);
 
+    auto staging = active_rocksdb_path_;
+    staging += ".restore.tmp";
     fs::create_directories(active_rocksdb_path_.parent_path());
-    std::error_code ec;
-    auto staging_path = restore_staging_path();
-    fs::remove_all(staging_path, ec);
-    if (ec) {
-      throw std::runtime_error("Failed to remove stale RocksDB restore staging directory " +
-                               staging_path.string() + ": " + ec.message());
-    }
-    ec.clear();
-    copy_directory_recursive(source, staging_path);
-    publish_staged_rocksdb_restore(staging_path);
+    fs::remove_all(staging);
+    copy_directory_recursive(source, staging);
+    fs::remove_all(active_rocksdb_path_);
+    fs::rename(staging, active_rocksdb_path_);
+    platform::sync_directory(active_rocksdb_path_.parent_path());
     LOG_INFO("recovery: restored rocksdb checkpoint from {}", source.string());
   }
 
  private:
-  [[nodiscard]] auto restore_staging_path() const -> fs::path {
-    auto staging_path = active_rocksdb_path_;
-    staging_path += ".restore.tmp";
-    return staging_path;
-  }
-
-  [[nodiscard]] auto restore_backup_path() const -> fs::path {
-    auto backup_path = active_rocksdb_path_;
-    backup_path += ".restore.bak";
-    return backup_path;
-  }
-
-  auto publish_staged_rocksdb_restore(const fs::path &staging_path) const -> void {
-    std::error_code ec;
-    auto backup_path = restore_backup_path();
-    fs::remove_all(backup_path, ec);
-    if (ec) {
-      std::error_code cleanup_ec;
-      fs::remove_all(staging_path, cleanup_ec);
-      throw std::runtime_error("Failed to remove stale RocksDB restore backup directory " +
-                               backup_path.string() + ": " + ec.message());
-    }
-
-    auto active_existed = fs::exists(active_rocksdb_path_);
-    if (active_existed) {
-      fs::rename(active_rocksdb_path_, backup_path, ec);
-      if (ec) {
-        std::error_code cleanup_ec;
-        fs::remove_all(staging_path, cleanup_ec);
-        throw std::runtime_error("Failed to move active RocksDB directory " +
-                                 active_rocksdb_path_.string() + " to restore backup " +
-                                 backup_path.string() + ": " + ec.message());
+  static auto require_complete_snapshot(const SnapshotManifest &manifest,
+                                        const fs::path &snapshot_dir) -> void {
+    for (const auto &relative :
+         {manifest.graph_file_, manifest.data_file_, manifest.quant_file_, manifest.rocksdb_dir_}) {
+      if (!relative.empty() && !fs::exists(snapshot_dir / relative)) {
+        throw std::runtime_error("recovery: snapshot " + manifest.snapshot_id_ + " is missing " +
+                                 (snapshot_dir / relative).string());
       }
     }
-
-    fs::rename(staging_path, active_rocksdb_path_, ec);
-    if (ec) {
-      std::error_code cleanup_ec;
-      fs::remove_all(staging_path, cleanup_ec);
-      if (active_existed) {
-        std::error_code rollback_ec;
-        fs::rename(backup_path, active_rocksdb_path_, rollback_ec);
-        if (rollback_ec) {
-          LOG_ERROR("Failed to roll back RocksDB restore backup {} to {}: {}",
-                    backup_path.string(),
-                    active_rocksdb_path_.string(),
-                    rollback_ec.message());
-        }
-      }
-      throw std::runtime_error("Failed to publish restored RocksDB directory " +
-                               active_rocksdb_path_.string() + ": " + ec.message());
-    }
-
-    auto parent = active_rocksdb_path_.parent_path();
-    if (!parent.empty()) {
-      platform::sync_directory(parent);
-    }
-
-    fs::remove_all(backup_path, ec);
-    if (ec) {
-      LOG_WARN("Failed to remove old RocksDB restore backup {}: {}",
-               backup_path.string(),
-               ec.message());
-    }
-  }
-
-  static auto require_snapshot_component(const fs::path &snapshot_dir,
-                                         const std::string &relative_path,
-                                         const char *component_name) -> void {
-    if (relative_path.empty()) {
-      return;
-    }
-    auto component_path = snapshot_dir / relative_path;
-    if (!fs::exists(component_path)) {
-      throw std::runtime_error(std::string("Recovery snapshot is incomplete: missing ") +
-                               component_name + " at " + component_path.string());
-    }
-  }
-
-  static auto validate_snapshot_complete(const SnapshotManifest &manifest,
-                                         const fs::path &snapshot_dir) -> void {
-    require_snapshot_component(snapshot_dir, manifest.graph_file_, "graph snapshot");
-    require_snapshot_component(snapshot_dir, manifest.data_file_, "data snapshot");
-    require_snapshot_component(snapshot_dir, manifest.quant_file_, "quant snapshot");
-    require_snapshot_component(snapshot_dir, manifest.rocksdb_dir_, "RocksDB checkpoint");
   }
 
   /**

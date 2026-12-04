@@ -435,7 +435,7 @@ TEST_F(RecoveryManagerTest, CurrentSnapshotTreatsMalformedManifestAsNoSnapshot) 
   EXPECT_FALSE(mgr.current_snapshot().has_value());
 }
 
-TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotPublishesViaBackupAndCleansIt) {
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotReplacesActiveDirectory) {
   auto mgr = make_manager();
   mgr.ensure_layout();
 
@@ -451,7 +451,7 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotPublishesViaBackupAndCleansIt)
     stale << "old data\n";
   }
 
-  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-restore-backup";
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-replace";
   auto snapshot_rocksdb = snapshot_dir / "rocksdb";
   fs::create_directories(snapshot_rocksdb);
   {
@@ -465,14 +465,14 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotPublishesViaBackupAndCleansIt)
     fresh << "new data\n";
   }
 
-  auto manifest = make_manifest("snapshot-restore-backup", 1);
+  auto manifest = make_manifest("snapshot-replace", 1);
   manifest.rocksdb_dir_ = "rocksdb";
 
   mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
 
-  fs::path backup_path = active_rocksdb_;
-  backup_path += ".restore.bak";
-  EXPECT_FALSE(fs::exists(backup_path));
+  fs::path staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  EXPECT_FALSE(fs::exists(staging_path));
   EXPECT_FALSE(fs::exists(active_rocksdb_ / "STALE"));
   EXPECT_TRUE(fs::exists(active_rocksdb_ / "FRESH"));
 
@@ -507,17 +507,14 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotReplacesLocalWritesEveryLoad) 
   EXPECT_FALSE(fs::exists(active_rocksdb_ / "LOCK"));
   EXPECT_TRUE(fs::exists(active_rocksdb_ / "CURRENT"));
 
-  // No idempotency marker is kept and no staging/backup residue remains.
+  // No idempotency marker is kept and no staging directory remains.
   EXPECT_FALSE(fs::exists(root_dir_ / "ACTIVE_ROCKSDB_SNAPSHOT"));
   auto staging_path = active_rocksdb_;
   staging_path += ".restore.tmp";
-  auto backup_path = active_rocksdb_;
-  backup_path += ".restore.bak";
   EXPECT_FALSE(fs::exists(staging_path));
-  EXPECT_FALSE(fs::exists(backup_path));
 }
 
-TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotCleansLeftoverStagingAndBackup) {
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotDiscardsLeftoverStaging) {
   auto mgr = make_manager();
   mgr.ensure_layout();
 
@@ -525,13 +522,11 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotCleansLeftoverStagingAndBackup
   write_text_file(active_rocksdb_ / "CURRENT", "OLD-MANIFEST\n");
   write_text_file(active_rocksdb_ / "STALE", "old data\n");
 
-  // Residue left behind by a crash during an earlier restore publish.
+  // A half-copied staging directory left behind by a crash during an earlier restore.
   auto staging_path = active_rocksdb_;
   staging_path += ".restore.tmp";
-  auto backup_path = active_rocksdb_;
-  backup_path += ".restore.bak";
   write_text_file(staging_path / "CURRENT", "HALF-COPIED\n");
-  write_text_file(backup_path / "CURRENT", "PREVIOUS-BACKUP\n");
+  write_text_file(staging_path / "PARTIAL", "half copied\n");
 
   auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-leftover";
   auto snapshot_rocksdb = snapshot_dir / "rocksdb";
@@ -543,9 +538,9 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotCleansLeftoverStagingAndBackup
 
   mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
 
-  // The leftover directories are cleared and the active directory matches the snapshot.
+  // The leftover is discarded and the active directory matches the snapshot.
   EXPECT_FALSE(fs::exists(staging_path));
-  EXPECT_FALSE(fs::exists(backup_path));
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "PARTIAL"));
   EXPECT_TRUE(fs::exists(active_rocksdb_ / "FRESH"));
   EXPECT_FALSE(fs::exists(active_rocksdb_ / "STALE"));
   EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "NEW-MANIFEST");
@@ -575,10 +570,7 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotIncompleteAbortsAndKeepsActive
   EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "OLD-MANIFEST");
   auto staging_path = active_rocksdb_;
   staging_path += ".restore.tmp";
-  auto backup_path = active_rocksdb_;
-  backup_path += ".restore.bak";
   EXPECT_FALSE(fs::exists(staging_path));
-  EXPECT_FALSE(fs::exists(backup_path));
 
   // Once the snapshot is complete, the next load publishes it cleanly.
   write_text_file(snapshot_dir / "graph.bin", "graph\n");
