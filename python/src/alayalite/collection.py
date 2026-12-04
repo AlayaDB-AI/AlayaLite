@@ -22,6 +22,17 @@ from .schema import IndexParams, load_schema, save_schema
 from .utils import normalize_vectors_for_cosine_metric
 
 
+def _normalize_item_id(item_id: Optional[Union[str, int]]) -> Optional[str]:
+    """Normalize an external item ID to ``str``.
+
+    ``None`` is preserved so the native layer can auto-assign an ID, matching the
+    behavior of an empty ID. Every other value (including integers) is converted
+    to its string form, so ``fit`` and the incremental ``insert``/``upsert`` paths
+    treat an integer ID and its string form as the same record.
+    """
+    return None if item_id is None else str(item_id)
+
+
 def _default_rocksdb_path(collection_name: str, base_dir: Optional[str] = None) -> str:
     if base_dir is not None:
         return os.path.join(base_dir, collection_name, "rocksdb")
@@ -277,7 +288,7 @@ class Collection:
                 cpp_index.insert(
                     vec,
                     100,  # ef
-                    item_id,
+                    _normalize_item_id(item_id),
                     document,
                     metadata or {},
                 )
@@ -298,6 +309,15 @@ class Collection:
         This avoids constructing a large intermediate ``List[tuple]`` before the
         first build and is the preferred path for large ``.npy + .jsonl`` datasets.
 
+        ``fit`` is a one-shot initial build: it may only be called on an empty
+        collection. Calling it on a collection that already holds data -- whether
+        that data was added through ``fit``, ``insert``/``upsert``, or loaded from
+        disk -- raises ``RuntimeError``; use ``insert``/``upsert`` to add to an
+        existing collection. Item IDs are normalized to ``str``, matching
+        ``insert`` and ``upsert``, so an integer ID and its string form address
+        the same record. If the underlying build fails (for example on a
+        duplicate item ID), the collection is left empty and remains retryable.
+
         Args:
             vectors: 2D vector matrix.
             item_ids: Optional external IDs. Defaults to row indices.
@@ -306,7 +326,7 @@ class Collection:
             ef_construction: Construction parameter for the initial index build.
             num_threads: Optional build thread override.
         """
-        if self.__index_py is not None:
+        if self.__index_py is not None or self.__cpp_index is not None:
             raise RuntimeError("Collection index is already initialized")
 
         vectors_arr = np.asarray(vectors)
@@ -320,7 +340,7 @@ class Collection:
             item_ids = [str(i) for i in range(data_size)]
         else:
             _assert(len(item_ids) == data_size, "item_ids length must match vectors rows")
-            item_ids = [str(item_id) for item_id in item_ids]
+            item_ids = [_normalize_item_id(item_id) for item_id in item_ids]
 
         if documents is None:
             documents = [""] * data_size
@@ -334,13 +354,16 @@ class Collection:
             _assert(len(metadata_list) == data_size, "metadata_list length must match vectors rows")
             metadata_list = [{} if metadata is None else dict(metadata) for metadata in metadata_list]
 
+        # Snapshot the params we are about to mutate so that a failed build
+        # leaves the collection in its original, retryable state.
+        previous_data_type = self.__index_params.data_type
+        previous_has_scalar_data = self.__index_params.has_scalar_data
+
         if self.__index_params.data_type is None:
             self.__index_params.data_type = vectors_arr.dtype
 
         self.__index_params.fill_none_values()
         self.__index_params.has_scalar_data = True
-
-        self.__index_py = Index(self.__name, self.__index_params)
 
         build_threads = num_threads if num_threads is not None else self.__index_params.build_threads
         if build_threads is None:
@@ -348,15 +371,30 @@ class Collection:
         else:
             _assert(build_threads > 0, "num_threads must be greater than 0")
 
-        self.__index_py.fit(
-            vectors_arr,
-            ef_construction=ef_construction,
-            num_threads=build_threads,
-            item_ids=item_ids,
-            documents=documents,
-            metadata_list=metadata_list,
-        )
-        self.__cpp_index = self.__index_py.get_cpp_index()
+        # Build into a local index and only publish it on success. Assigning
+        # __index_py up front would leave an unfitted index behind on failure,
+        # and every later insert() would then raise "backend unavailable".
+        index = Index(self.__name, self.__index_params)
+        try:
+            index.fit(
+                vectors_arr,
+                ef_construction=ef_construction,
+                num_threads=build_threads,
+                item_ids=item_ids,
+                documents=documents,
+                metadata_list=metadata_list,
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            try:
+                index.close()
+            except (AttributeError, RuntimeError):
+                pass
+            self.__index_params.data_type = previous_data_type
+            self.__index_params.has_scalar_data = previous_has_scalar_data
+            raise
+
+        self.__index_py = index
+        self.__cpp_index = index.get_cpp_index()
         self._maybe_persist_schema_for_recovery()
 
     def upsert(self, items: List[tuple]):
@@ -377,7 +415,7 @@ class Collection:
             cpp_index.upsert(
                 vec,
                 100,  # ef
-                item_id,
+                _normalize_item_id(item_id),
                 document,
                 metadata or {},
             )

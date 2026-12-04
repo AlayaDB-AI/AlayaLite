@@ -166,6 +166,38 @@ class TestCollection(unittest.TestCase):
 
         self.assertEqual(mock_fit.call_args.kwargs["num_threads"], 3)
 
+    def test_fit_failure_leaves_collection_retryable(self):
+        """A failed columnar fit must leave the collection empty and retryable."""
+        vectors = np.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=np.float32)
+        with self.assertRaisesRegex(RuntimeError, "Duplicate item_id: dup"):
+            self.collection.fit(vectors, item_ids=["dup", "dup"])
+
+        # The collection is still empty, so a fresh build succeeds.
+        self.collection.insert([("ok", "Document OK", np.array([0.1, 0.2, 0.3], dtype=np.float32), {})])
+        self.assertEqual(self.collection.get_by_id(["ok"])["document"], ["Document OK"])
+
+    def test_fit_on_initialized_collection_raises(self):
+        """fit() is a one-shot initial build and refuses an already-populated collection."""
+        self.collection.insert([("a", "Document A", np.array([0.1, 0.2, 0.3], dtype=np.float32), {})])
+
+        with self.assertRaisesRegex(RuntimeError, "already initialized"):
+            self.collection.fit(np.array([[0.4, 0.5, 0.6]], dtype=np.float32), item_ids=["b"])
+
+        # The existing data is untouched.
+        self.assertEqual(self.collection.get_by_id(["a"])["document"], ["Document A"])
+
+    def test_integer_item_id_is_consistent_between_first_batch_and_incremental(self):
+        """Integer item IDs are normalized to str in both the first batch and later inserts."""
+        # First batch accepts an integer ID and stores it as its string form.
+        self.collection.insert([(1, "Document 1", np.array([0.1, 0.2, 0.3], dtype=np.float32), {})])
+        self.assertEqual(self.collection.get_by_id(["1"])["document"], ["Document 1"])
+
+        # Incremental insert accepts an integer ID the same way.
+        self.collection.insert([(7, "Document 7", np.array([0.4, 0.5, 0.6], dtype=np.float32), {})])
+        result = self.collection.get_by_id(["7"])
+        self.assertEqual(result["id"], ["7"])
+        self.assertEqual(result["document"], ["Document 7"])
+
     def test_upsert_fit_and_concat(self):
         items = [
             (1, "Document 1", np.array([0.1, 0.2, 0.3], dtype=np.float32), {"category": "A"}),
