@@ -64,6 +64,13 @@ static auto write_text_file(const fs::path &path, const std::string &content) ->
   output << content;
 }
 
+static auto read_first_line(const fs::path &path) -> std::string {
+  std::ifstream input(path);
+  std::string line;
+  std::getline(input, line);
+  return line;
+}
+
 // ---------------------------------------------------------------------------
 // WalTest
 // ---------------------------------------------------------------------------
@@ -508,6 +515,78 @@ TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotReplacesLocalWritesEveryLoad) 
   backup_path += ".restore.bak";
   EXPECT_FALSE(fs::exists(staging_path));
   EXPECT_FALSE(fs::exists(backup_path));
+}
+
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotCleansLeftoverStagingAndBackup) {
+  auto mgr = make_manager();
+  mgr.ensure_layout();
+
+  // A valid active directory left by a previous run.
+  write_text_file(active_rocksdb_ / "CURRENT", "OLD-MANIFEST\n");
+  write_text_file(active_rocksdb_ / "STALE", "old data\n");
+
+  // Residue left behind by a crash during an earlier restore publish.
+  auto staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  auto backup_path = active_rocksdb_;
+  backup_path += ".restore.bak";
+  write_text_file(staging_path / "CURRENT", "HALF-COPIED\n");
+  write_text_file(backup_path / "CURRENT", "PREVIOUS-BACKUP\n");
+
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-leftover";
+  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
+  write_text_file(snapshot_rocksdb / "CURRENT", "NEW-MANIFEST\n");
+  write_text_file(snapshot_rocksdb / "FRESH", "new data\n");
+
+  auto manifest = make_manifest("snapshot-leftover", 1);
+  manifest.rocksdb_dir_ = "rocksdb";
+
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+
+  // The leftover directories are cleared and the active directory matches the snapshot.
+  EXPECT_FALSE(fs::exists(staging_path));
+  EXPECT_FALSE(fs::exists(backup_path));
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "FRESH"));
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "STALE"));
+  EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "NEW-MANIFEST");
+}
+
+TEST_F(RecoveryManagerTest, RestoreRocksDBSnapshotIncompleteAbortsAndKeepsActive) {
+  auto mgr = make_manager();
+  mgr.ensure_layout();
+
+  // A valid active directory that must survive a failed restore untouched.
+  write_text_file(active_rocksdb_ / "CURRENT", "OLD-MANIFEST\n");
+  write_text_file(active_rocksdb_ / "KEEP", "live data\n");
+
+  auto snapshot_dir = root_dir_ / "snapshots" / "snapshot-incomplete";
+  auto snapshot_rocksdb = snapshot_dir / "rocksdb";
+  write_text_file(snapshot_rocksdb / "CURRENT", "NEW-MANIFEST\n");
+
+  auto manifest = make_manifest("snapshot-incomplete", 1);
+  manifest.rocksdb_dir_ = "rocksdb";
+  manifest.graph_file_ = "graph.bin";  // Declared by the manifest but missing from the snapshot.
+
+  EXPECT_THROW(mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir),
+               std::runtime_error);
+
+  // The failed restore must not touch the existing active directory or leave residue.
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "KEEP"));
+  EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "OLD-MANIFEST");
+  auto staging_path = active_rocksdb_;
+  staging_path += ".restore.tmp";
+  auto backup_path = active_rocksdb_;
+  backup_path += ".restore.bak";
+  EXPECT_FALSE(fs::exists(staging_path));
+  EXPECT_FALSE(fs::exists(backup_path));
+
+  // Once the snapshot is complete, the next load publishes it cleanly.
+  write_text_file(snapshot_dir / "graph.bin", "graph\n");
+  write_text_file(snapshot_rocksdb / "FRESH", "new data\n");
+  mgr.restore_active_rocksdb_from_snapshot(manifest, snapshot_dir);
+  EXPECT_TRUE(fs::exists(active_rocksdb_ / "FRESH"));
+  EXPECT_FALSE(fs::exists(active_rocksdb_ / "KEEP"));
+  EXPECT_EQ(read_first_line(active_rocksdb_ / "CURRENT"), "NEW-MANIFEST");
 }
 
 TEST_F(RecoveryManagerTest, OldSnapshotsRemovedAfterPublish) {
